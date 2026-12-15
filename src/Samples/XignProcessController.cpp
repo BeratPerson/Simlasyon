@@ -6,6 +6,7 @@
 #include "kernel/XignDriverInterface.hpp"
 #include <windows.h>
 #include <cstdarg>
+#include <cstdio>
 #include <thread>
 #include <chrono>
 
@@ -40,6 +41,54 @@ namespace XignSamples
     std::shared_ptr<Xign::IDriverClient> XignProcessController::GetDriverClient() const
     {
         return m_driverClient;
+    }
+
+    void XignProcessController::SetTraceCallback(TraceCallback callback)
+    {
+        m_traceCallback = std::move(callback);
+    }
+
+    // Xhunter2Driver ise opcode trace'i bağla (her çağrıda idempotent yeniden
+    // kurulum). Options gate callback içinde uygulanır — trace callback'i
+    // driver'a koşulsuz bağlı kalır, karar SetOptions ile anında değişebilir.
+    // F2 race teşhisi: trace ayrıca dosyaya da yazılır (C:\ko_driver_trace.log)
+    // çünkü UI log callback'i worker thread'lerden çağrıldığında thread-safe değil.
+    void XignProcessController::AttachTraceIfNeeded()
+    {
+        if (m_traceAttached) return;
+
+        auto drv = std::dynamic_pointer_cast<Xign::Xhunter2Driver>(m_driverClient);
+        if (!drv) return;
+
+        drv->SetTraceCallback([this](const Xign::Xhunter2Driver::CommandTrace& tr) {
+            if (!m_options.TraceDriverCommands) return;
+
+            Log(L"    [TRACE] op=%-4u st=%-6d val=0x%llX %s%s (%.1f ms)",
+                tr.opcode, tr.status, (unsigned long long)tr.value,
+                tr.transportOk ? "ok " : "ERR",
+                tr.responseLooksEmpty ? "EMPTY" : "resp",
+                tr.elapsedMs);
+
+            // File-sink
+            static FILE* f = nullptr;
+            if (!f) _wfopen_s(&f, L"C:\\ko_driver_trace.log", L"a, ccs=UTF-8");
+            if (f)
+            {
+                fwprintf(f, L"    [DRV] opcode=%lu ok=%d status=%d value=0x%llX empty=%d %.1fms\n",
+                    tr.opcode, tr.transportOk ? 1 : 0, tr.status,
+                    (unsigned long long)tr.value, tr.responseLooksEmpty ? 1 : 0,
+                    tr.elapsedMs);
+            }
+
+            if (m_traceCallback)
+            {
+                DriverCommandTrace dt{ tr.opcode, tr.status, tr.value,
+                                       tr.transportOk, tr.responseLooksEmpty, tr.elapsedMs };
+                m_traceCallback(dt);
+            }
+        });
+
+        m_traceAttached = true;
     }
 
     void XignProcessController::Log(const wchar_t* fmt, ...)
@@ -89,6 +138,8 @@ namespace XignSamples
         InjectionResult result;
         result.FailedStep = InjectionStep::ValidatingInputs;
 
+        auto totalStart = std::chrono::steady_clock::now();
+
         // Step 1: Validate file path
         std::wstring absDllPath = dllPath;
         wchar_t pathBuf[MAX_PATH] = {};
@@ -107,13 +158,21 @@ namespace XignSamples
             return result;
         }
 
-        Log(L"[*] Starting injection sequence on PID: %lu", pid);
+        Log(L"==================================================");
+        Log(L"[*] ENJEKSIYON ZAMANLAMASI BASLATILDI (PID: %lu)", pid);
         Log(L"[*] Target DLL: %s", absDllPath.c_str());
+        Log(L"[*] Options: register=%d unlinkX3=%d suspendForMap=%d selfHide=%d trace=%d",
+            m_options.DriverRegister, m_options.UnlinkX3, m_options.SuspendForMap,
+            m_options.PayloadSelfHide, m_options.TraceDriverCommands);
 
-        // Step 2: Driver registration if active
-        if (IsDriverReady())
+        AttachTraceIfNeeded();
+
+        // Step 2: Driver registration if active (F1: PID artık pakete konuyor)
+        if (m_options.DriverRegister && IsDriverReady())
         {
+            result.FailedStep = InjectionStep::DriverRegistration;
             Log(L"[*] Registering PID with driver gate...");
+
             if (m_driverClient->RegisterProcess(pid))
             {
                 Log(L"[+] Driver PID registration succeeded.");
@@ -122,6 +181,10 @@ namespace XignSamples
             {
                 Log(L"[!] Driver PID registration returned non-success; proceeding with standard pipeline.");
             }
+        }
+        else if (m_options.DriverRegister)
+        {
+            Log(L"[*] Driver gate not ready (no device); skipping register (E4 baseline).");
         }
 
         // Step 3: Attach to process
@@ -141,41 +204,38 @@ namespace XignSamples
         // Step 4: Module timing check
         result.FailedStep = InjectionStep::WaitingAntiCheatModule;
         Log(L"[*] Checking for x3.xem module...");
-        bool x3Found = WaitForModuleXign(proc, L"x3.xem", 5000);
+        bool x3Found = WaitForModuleXign(proc, L"x3.xem", m_options.X3ModuleTimeoutMs);
+        uintptr_t x3base = 0;
         if (x3Found)
         {
             auto x3mod = proc.modules().GetModule(L"x3.xem");
             if (x3mod)
             {
+                x3base = static_cast<uintptr_t>(x3mod->baseAddress);
                 Log(L"[+] Found x3.xem @ 0x%p (size: 0x%X)", (void*)x3mod->baseAddress, x3mod->size);
             }
         }
 
-        // Step 5: Process synchronization
-        result.FailedStep = InjectionStep::SuspendingProcess;
-        Log(L"[*] Suspending target threads for PEB synchronization...");
-        if (!SuspendProcessXign(proc))
+        // Step 5: Process synchronization (sadece UnlinkX3 gerekliyse suspend)
+        if (m_options.UnlinkX3 && x3Found)
         {
-            result.StatusMessage = L"Failed to suspend process threads.";
-            Log(L"[-] %s", result.StatusMessage.c_str());
-            proc.Detach();
-            return result;
-        }
-
-        if (x3Found)
-        {
-            result.FailedStep = InjectionStep::UnlinkingPeb;
-            auto x3mod = proc.modules().GetModule(L"x3.xem");
-            if (x3mod)
+            result.FailedStep = InjectionStep::SuspendingProcess;
+            Log(L"[*] Suspending target threads for PEB synchronization...");
+            if (!SuspendProcessXign(proc))
             {
-                uintptr_t x3base = static_cast<uintptr_t>(x3mod->baseAddress);
-                RemoteUnlinkModule(proc, x3base, L"x3.xem");
+                result.StatusMessage = L"Failed to suspend process threads.";
+                Log(L"[-] %s", result.StatusMessage.c_str());
+                proc.Detach();
+                return result;
             }
-        }
 
-        result.FailedStep = InjectionStep::ResumingProcess;
-        Log(L"[*] Resuming process for loader RPC execution...");
-        ResumeProcessXign(proc);
+            result.FailedStep = InjectionStep::UnlinkingPeb;
+            RemoteUnlinkModule(proc, x3base, L"x3.xem");
+
+            result.FailedStep = InjectionStep::ResumingProcess;
+            Log(L"[*] Resuming process for loader RPC execution...");
+            ResumeProcessXign(proc);
+        }
 
         // Step 6: Perform Manual Map
         result.FailedStep = InjectionStep::MappingImage;
@@ -192,22 +252,35 @@ namespace XignSamples
         result.MappedBase = mappedBase;
         Log(L"[+] Image mapped successfully at: 0x%p", (void*)mappedBase);
 
-        // Step 7: Post-mapping cleanup
-        result.FailedStep = InjectionStep::PostMappingCleanup;
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        SuspendProcessXign(proc);
-        RemoteUnlinkModule(proc, mappedBase, L"injected.dll");
-        ResumeProcessXign(proc);
+        // Step 7: Post-mapping cleanup (mapped base PEB'deyse unlink —
+        // MapImage Ldr_None ile map ediyorsa zaten PEB'de değildir, no-op)
+        if (m_options.PayloadSelfHide)
+        {
+            result.FailedStep = InjectionStep::PostMappingCleanup;
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+            bool suspended = false;
+            if (m_options.SuspendForMap)
+                suspended = SuspendProcessXign(proc);
+
+            RemoteUnlinkModule(proc, mappedBase, L"injected.dll");
+
+            if (suspended)
+                ResumeProcessXign(proc);
+        }
 
         // Step 8: Detach
         result.FailedStep = InjectionStep::DetachingProcess;
         proc.Detach();
         Log(L"[*] Process detached safely.");
 
+        auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - totalStart).count();
+
         result.Success = true;
         result.FailedStep = InjectionStep::Completed;
         result.StatusMessage = L"Injection completed successfully.";
-        Log(L"[+] %s", result.StatusMessage.c_str());
+        Log(L"[+] %s (toplam: %lld ms)", result.StatusMessage.c_str(), (long long)totalMs);
 
         return result;
     }

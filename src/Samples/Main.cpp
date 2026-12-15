@@ -1,87 +1,125 @@
+// ============================================================================
+// ko_inject — konsol enjektör + verify harness
+//
+// Kullanım:
+//   ko_inject <pid> <dll.yaml>                     → inject et
+//   ko_inject <pid> <dll> --verify [mappedBase]    → inject + doğrula
+//   ko_inject <pid> --verify-only <dllAdi> [base]  → sadece doğrula
+// ============================================================================
 #include <Windows.h>
 #include <iostream>
 #include <string>
 #include <thread>
 #include <chrono>
-#include <vector>
 
 #include "BlackBone/Process/Process.h"
 #include "ManualMapXign.h"
+#include "XignProcessController.hpp"
 #include "GameMemory.h"
 
-#pragma comment(lib, "Blackbone.lib")
+#pragma comment(lib, "comdlg32.lib")
 
 using namespace blackbone;
 
+static void ConsoleLogRaw(const wchar_t* fmt, ...)
+{
+    wchar_t buf[2048] = {};
+    va_list args;
+    va_start(args, fmt);
+    vswprintf_s(buf, _countof(buf), fmt, args);
+    va_end(args);
+    std::wcout << buf << std::endl;
+}
+
 int wmain(int argc, wchar_t* argv[])
 {
-    if (argc < 2) {
-        std::wcout << L"Kullanim: Injector.exe <PID>\n";
+    SetXignLogCallback(ConsoleLogRaw);
+
+    if (argc < 2)
+    {
+        std::wcout << L"Kullanim:\n"
+                   L"  ko_inject <pid> <dll>                     inject\n"
+                   L"  ko_inject <pid> <dll> --verify [base]     inject + verify\n"
+                   L"  ko_inject <pid> --verify-only <dllAdi>    sadece verify\n";
         return 1;
     }
 
-    DWORD pid = std::wcstoul(argv[1], nullptr, 10);
-    std::wcout << L"[+] Hedef PID: " << pid << std::endl;
+    DWORD pid = _wtoi(argv[1]);
+    if (!pid)
+    {
+        // argv[1] process adı olabilir
+        pid = FindProcessByName(argv[1]);
+        if (!pid) { std::wcerr << L"[-] Process bulunamadi: " << argv[1] << L"\n"; return 1; }
+        std::wcout << L"[+] '" << argv[1] << L"' → PID " << pid << L"\n";
+    }
 
-    // 1. Process'e attach ol
+    XignSamples::XignProcessController controller;
+    controller.SetLogCallback([](const wchar_t* m) { ConsoleLogRaw(L"%s", m); });
+
+    // --- Inject modu ---
+    bool doInject = argc > 2 && wcscmp(argv[2], L"--verify-only") != 0;
+    bool doVerify = false;
+    std::wstring dllPath, payloadName;
+    uintptr_t mappedBase = 0;
+
+    if (doInject)
+    {
+        dllPath = argv[2];
+        for (int i = 3; i < argc; ++i)
+        {
+            if (wcscmp(argv[i], L"--verify") == 0) doVerify = true;
+            else mappedBase = _wtoi64(argv[i]);
+        }
+    }
+    else // verify-only
+    {
+        doVerify = true;
+        payloadName = argv[2];
+        if (argc > 3) mappedBase = _wtoi64(argv[3]);
+    }
+
+    if (doInject)
+    {
+        XignSamples::InjectionOptions opts;
+        // Varsayılanlar UI ile aynı; komut satırında ayarlamak için burası genişletilebilir
+        auto result = controller.ExecuteInjection(pid, dllPath);
+        if (!result.Success)
+        {
+            std::wcerr << L"[-] Inject basarisiz: " << result.StatusMessage << L"\n";
+            return 2;
+        }
+        mappedBase = result.MappedBase;
+        // payload adı: dllPath'in basename'i
+        wchar_t name[MAX_PATH] = {};
+        if (GetFileAttributesW(dllPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            wcscpy_s(name, dllPath.c_str());
+            wchar_t* slash = wcsrchr(name, L'\\');
+            if (slash) memmove_s(name, sizeof(name), slash + 1, (wcslen(slash + 1) + 1) * sizeof(wchar_t));
+        }
+        payloadName = name;
+    }
+
+    if (!doVerify)
+        return 0;
+
+    // --- Verify ---
+    std::this_thread::sleep_for(std::chrono::seconds(2));
     Process proc;
-    if (!NT_SUCCESS(proc.Attach(pid))) {
-        std::wcerr << L"[-] Process'e attach olunamadi." << std::endl;
-        return 1;
-    }
-    std::wcout << L"[+] Attach basarili." << std::endl;
-
-    // 2. x3.xem yuklenene kadar bekle (max 25sn)
-    std::wcout << L"[*] x3.xem bekleniyor (max 25sn)..." << std::endl;
-    if (!WaitForModuleXign(proc, L"x3.xem", 25000)) {
-        std::wcout << L"[!] x3.xem zaman asimina ugradi, devam ediliyor..." << std::endl;
-    }
-    else {
-        std::wcout << L"[+] x3.xem bellekte." << std::endl;
+    if (!NT_SUCCESS(proc.Attach(pid)))
+    {
+        std::wcerr << L"[-] Verify: attach basarisiz\n";
+        return 3;
     }
 
-    // 3. SURECI DONDUR (Atomic bypass baslangici)
-    std::wcout << L"[*] Surec askiya aliniyor..." << std::endl;
-    if (!SuspendProcessXign(proc)) {
-        std::wcerr << L"[-] Suspend basarisiz!" << std::endl;
-        return 1;
-    }
+    VerifyOptions vopts;
+    vopts.MappedBase = mappedBase;
+    vopts.PayloadName = payloadName.empty() ? L"payload.dll" : payloadName;
+    VerifyReport vrep;
 
-    // 4. x3.xem PEB'den cikar (Remote Unlink)
-    auto x3mod = proc.modules().GetModule(L"x3.xem");
-    if (x3mod) {
-        std::wcout << L"[+] x3.xem Base: 0x" << std::hex << x3mod->baseAddress << std::dec << std::endl;
-        RemoteUnlinkModule(proc, static_cast<uintptr_t>(x3mod->baseAddress), L"x3.xem");
-    }
-    else {
-        std::wcout << L"[!] x3.xem base bulunamadi, unlink atlaniyor." << std::endl;
-    }
-
-    // 5. berat.dll MANUAL MAP ile enjekte et (LoadLibrary cagrilmaz!)
-    std::wcout << L"[*] Manual Map inject baslatiliyor..." << std::endl;
-    uintptr_t mappedBase = ManualMapDll(proc, L"berat.dll");
-    if (!mappedBase) {
-        std::wcerr << L"[-] Inject basarisiz! Surec devam ettirilecek." << std::endl;
-        ResumeProcessXign(proc);
-        return 1;
-    }
-
-    // 6. berat.dll PEB'den gizle (Self-hide remote)
-    std::wcout << L"[*] berat.dll PEB unlink yapiliyor..." << std::endl;
-    RemoteUnlinkModule(proc, mappedBase, L"berat.dll");
-
-    // 7. SURECI DEVAM ETTIR
-    std::wcout << L"[*] Surec devam ettiriliyor..." << std::endl;
-    ResumeProcessXign(proc);
-
-    // 8. (Opsiyonel) Oyun belleginden okuma/yazma testi
-    GameMemory mem(proc);
-    uintptr_t ptrTest = 0;
-    if (mem.Read<uintptr_t>(mappedBase, ptrTest)) {
-        std::wcout << L"[+] Bellek okuma aktif. Ornek deger: 0x" << std::hex << ptrTest << std::endl;
-    }
-
-    std::wcout << L"[+] Bypass zinciri tamamlandi." << std::endl;
+    bool hidden = VerifyTargetProcess(proc, vopts, vrep);
     proc.Detach();
-    return 0;
+
+    std::wcout << L"\n=== VERIFY SONUCU: " << (hidden ? L"PASS" : L"FAIL") << L" ===\n";
+    return hidden ? 0 : 4;
 }

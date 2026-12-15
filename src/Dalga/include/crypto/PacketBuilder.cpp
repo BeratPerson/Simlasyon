@@ -1,10 +1,12 @@
 #include "PacketBuilder.hpp"
 #include "XignDefs.hpp"
 #include <cstring>
+#include <algorithm>
 
 namespace Xign
 {
-    std::vector<uint8_t> AxHunterPacketBuilder::BuildRequest(uint32_t opcode, uint64_t respPtr)
+    std::vector<uint8_t> AxHunterPacketBuilder::BuildRequest(uint32_t opcode, uint64_t respPtr,
+                                                             const std::vector<uint8_t>& args)
     {
         std::vector<uint8_t> req(XH2_REQ_SZ, 0);
         *reinterpret_cast<uint32_t*>(&req[24]) = static_cast<uint32_t>(XH2_REQ_SZ);
@@ -12,7 +14,21 @@ namespace Xign
         *reinterpret_cast<uint32_t*>(&req[32]) = XHUNTER2_SEED_KEY;
         *reinterpret_cast<uint32_t*>(&req[XH2_OPCODE_OFF]) = opcode;
         std::memcpy(&req[XH2_RESP_PTR_OFF], &respPtr, sizeof(respPtr));
+
+        if (!args.empty())
+        {
+            const size_t cap = XH2_REQ_SZ - XH2_ARG_OFF;
+            std::memcpy(&req[XH2_ARG_OFF], args.data(), (std::min)(args.size(), cap));
+        }
         return req;
+    }
+
+    std::vector<uint8_t> AxHunterPacketBuilder::MakeArgsU32(uint32_t value, size_t totalSize)
+    {
+        std::vector<uint8_t> a(totalSize, 0);
+        if (totalSize >= sizeof(value))
+            std::memcpy(a.data(), &value, sizeof(value));
+        return a;
     }
 
     bool AxHunterPacketBuilder::EncryptRequest(std::vector<uint8_t>& buf)

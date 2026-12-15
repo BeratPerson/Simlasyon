@@ -1,0 +1,40 @@
+# Build artifacts
+build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+CMakePresets.json
+
+# Visual Studio
+.vs/
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.sln
+!third_party/**/*.sln
+
+# BlackBone vendored (repo içinde kalır, build artifact'ları hariç)
+third_party/Blackbone/.github/
+
+# Logs
+*.log
+ko_driver_trace.log
+ko_payload.log
+ko_verify_report.json
+
+# Object files
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+!third_party/**/*.lib
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# IDE
+*.idea/
+*.vscode/

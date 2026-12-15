@@ -92,7 +92,8 @@ static void TestLcg()
 static void TestPacket()
 {
     std::cout << "\n[*] === Packet Builder ===\n";
-    auto pkt = AxHunterPacketBuilder::BuildRequest(CMD_OPEN_PROC, 0xDEADBEEFCAFE0000ULL);
+    auto pkt = AxHunterPacketBuilder::BuildRequest(CMD_OPEN_PROC, 0xDEADBEEFCAFE0000ULL,
+                                                   AxHunterPacketBuilder::MakeArgsU32(0x1234));
     std::cout << "    Size:   " << std::dec << pkt.size() << " (exp " << XH2_REQ_SZ << ")\n";
     std::cout << "    Magic:  0x" << std::hex << *reinterpret_cast<uint32_t*>(&pkt[28]) << '\n';
     std::cout << "    Seed:   0x" << *reinterpret_cast<uint32_t*>(&pkt[32]) << '\n';

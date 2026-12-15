@@ -1,6 +1,5 @@
 #pragma once
 #include <cstdint>
-#include <string>
 #include <vector>
 #include <memory>
 #include <functional>
@@ -8,6 +7,18 @@
 
 namespace XignSamples
 {
+    // Tek satırlık driver opcode trace kaydı (Faz 3 telemetri)
+    struct DriverCommandTrace
+    {
+        uint32_t Opcode;
+        int32_t Status;
+        uint64_t Value;
+        bool TransportOk;
+        bool ResponseEmpty;
+        double ElapsedMs;
+    };
+
+    using TraceCallback = std::function<void(const DriverCommandTrace&)>;
     enum class InjectionStep
     {
         Idle,
@@ -37,17 +48,33 @@ namespace XignSamples
         std::wstring StatusMessage{};
     };
 
+    // Enjeksiyon davranış anahtarları (E1-E7 ayrıştırma deneyleri için)
+    struct InjectionOptions
+    {
+        bool DriverRegister{ true };   // CMD_REGISTER gate (F1)
+        bool UnlinkX3{ true };         // x3.xem PEB unlink
+        bool SuspendForMap{ true };    // map öncesi suspend penceresi
+        bool PayloadSelfHide{ true };  // mapped base PEB unlink (no-op eğer Ldr_None)
+        uint32_t X3ModuleTimeoutMs{ 5000 };
+        bool   TraceDriverCommands{ true }; // opcode tracing
+    };
+
     using LogCallback = std::function<void(const wchar_t* message)>;
 
     class XignProcessController
     {
     public:
+        using LogFn = std::function<void(const wchar_t* message)>;
+
         explicit XignProcessController(std::shared_ptr<Xign::IDriverClient> driverClient = nullptr);
         ~XignProcessController();
 
-        void SetLogCallback(LogCallback callback);
+        void SetLogCallback(LogFn callback);
+        void SetTraceCallback(TraceCallback callback);
         void SetDriverClient(std::shared_ptr<Xign::IDriverClient> driverClient);
         std::shared_ptr<Xign::IDriverClient> GetDriverClient() const;
+        void SetOptions(const InjectionOptions& opts) { m_options = opts; }
+        const InjectionOptions& Options() const { return m_options; }
 
         bool InitializeDriver(const std::vector<uint8_t>& wbmfBytes, const std::wstring& deviceName = L"");
         void ShutdownDriver();
@@ -57,8 +84,12 @@ namespace XignSamples
 
     private:
         void Log(const wchar_t* fmt, ...);
+        void AttachTraceIfNeeded();
 
         std::shared_ptr<Xign::IDriverClient> m_driverClient;
-        LogCallback m_logCallback;
+        LogFn m_logCallback;
+        TraceCallback m_traceCallback;
+        InjectionOptions m_options;
+        bool m_traceAttached{ false };
     };
 }

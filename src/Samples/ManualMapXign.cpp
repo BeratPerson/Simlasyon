@@ -1,5 +1,7 @@
 #include "ManualMapXign.h"
 #include <iostream>
+#include <cstdarg>
+#include <cstdio>
 #include <chrono>
 #include <thread>
 #include <tlhelp32.h>
@@ -20,7 +22,8 @@ static void InternalLog(const wchar_t* fmt, ...)
     wchar_t buf[2048] = {};
     va_list args;
     va_start(args, fmt);
-    vswprintf_s(buf, fmt, args);
+    // F7 fix: vswprintf_s requires the buffer size as the second argument.
+    vswprintf_s(buf, _countof(buf), fmt, args);
     va_end(args);
     g_logCb(L"%s", buf);
 }
@@ -61,7 +64,7 @@ bool WaitForModuleXign(Process& proc, const wchar_t* modName, DWORD timeoutMs)
         if (proc.modules().GetModule(modName))
         {
             auto mod = proc.modules().GetModule(modName);
-            InternalLog(L"[+] '%s' modulu bellekte yakalandi! Taban Adresi: 0x%p, Boyut: 0x%X (%lld ms sonra)", 
+            InternalLog(L"[+] '%s' modulu bellekte yakalandi! Taban Adresi: 0x%p, Boyut: 0x%X (%lld ms sonra)",
                 modName, (void*)mod->baseAddress, mod->size, elapsedMs);
             return true;
         }
@@ -83,6 +86,12 @@ bool WaitForModuleXign(Process& proc, const wchar_t* modName, DWORD timeoutMs)
     }
 }
 
+// ============================================================================
+// F5 instrumentasyonu: suspend/resume pencere süreleri loglanır.
+// ============================================================================
+static std::chrono::steady_clock::time_point g_suspendStart{};
+static bool g_suspendActive = false;
+
 bool SuspendProcessXign(Process& proc)
 {
     static auto NtSuspendProcess = (NTSTATUS(NTAPI*)(HANDLE))GetProcAddress(
@@ -96,14 +105,14 @@ bool SuspendProcessXign(Process& proc)
     NTSTATUS status = NtSuspendProcess(proc.core().handle());
     if (NT_SUCCESS(status))
     {
-        InternalLog(L"[+] NtSuspendProcess basarili (STATUS: 0x%08X). Surec donduruldu.", status);
+        g_suspendActive = true;
+        g_suspendStart = std::chrono::steady_clock::now();
+        InternalLog(L"[+] NtSuspendProcess basarili. Surec donduruldu.");
         return true;
     }
-    else
-    {
-        InternalLog(L"[-] NtSuspendProcess basarisiz (STATUS: 0x%08X)!", status);
-        return false;
-    }
+
+    InternalLog(L"[-] NtSuspendProcess basarisiz (STATUS: 0x%08X)!", status);
+    return false;
 }
 
 bool ResumeProcessXign(Process& proc)
@@ -119,37 +128,87 @@ bool ResumeProcessXign(Process& proc)
     NTSTATUS status = NtResumeProcess(proc.core().handle());
     if (NT_SUCCESS(status))
     {
-        InternalLog(L"[+] NtResumeProcess basarili (STATUS: 0x%08X). Surec calismaya devam ediyor.", status);
+        if (g_suspendActive)
+        {
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - g_suspendStart).count();
+            g_suspendActive = false;
+            InternalLog(L"[+] NtResumeProcess basarili. Suspend penceresi: %lld ms", (long long)ms);
+        }
+        else
+        {
+            InternalLog(L"[+] NtResumeProcess basarili.");
+        }
         return true;
     }
-    else
-    {
-        InternalLog(L"[-] NtResumeProcess basarisiz (STATUS: 0x%08X)!", status);
-        return false;
-    }
+
+    InternalLog(L"[-] NtResumeProcess basarisiz (STATUS: 0x%08X)!", status);
+    return false;
 }
 
-uintptr_t ManualMapDll(Process& proc, const wchar_t* dllPath)
+// ============================================================================
+// F4 fix: hedef bitness tespiti + bitness-bazlı PEB ofsetleri
+// ============================================================================
+TargetBitness DetectTargetBitness(HANDLE processHandle)
 {
-    InternalLog(L"[*] ManualMap: Haritalama baslatiliyor (DLL: %s)...", dllPath);
+    // Önce IsWow64Process2 (Win10+): processMachine == I386 → 32-bit hedef
+    using FnWow64Process2 = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+    static auto pWow64Process2 = (FnWow64Process2)GetProcAddress(
+        GetModuleHandleW(L"kernel32.dll"), "IsWow64Process2");
 
-    eLoadFlags flags = eLoadFlags::WipeHeader;
-    if (NT_SUCCESS(Driver().EnsureLoaded()))
-        flags |= eLoadFlags::HideVAD;
-
-    auto image = proc.mmap().MapImage(dllPath, flags);
-
-    if (!image)
+    if (pWow64Process2)
     {
-        InternalLog(L"[-] MapImage basarisiz! NTSTATUS: 0x%08X", image.status);
-        return 0;
+        USHORT procMachine = 0, nativeMachine = 0;
+        if (pWow64Process2(processHandle, &procMachine, &nativeMachine))
+        {
+            if (nativeMachine == 0 || nativeMachine == IMAGE_FILE_MACHINE_AMD64)
+            {
+                // 64-bit OS
+                return procMachine == IMAGE_FILE_MACHINE_I386 ? TargetBitness::X86
+                                                              : TargetBitness::X64;
+            }
+            return TargetBitness::X86; // 32-bit OS → her şey x86
+        }
     }
 
-    auto modInfo = image.result();
-    uintptr_t base = static_cast<uintptr_t>(modInfo->baseAddress);
-    InternalLog(L"[+] Manual Map tamamlandi. Base: 0x%p, Boyut: 0x%X", (void*)base, modInfo->size);
+    // Fallback: IsWow64Process (yalnızca x64 OS'tan çağrılabilirdi; eski yol)
+    using FnWow64Process = BOOL(WINAPI*)(HANDLE, BOOL*);
+    static auto pWow64Process = (FnWow64Process)GetProcAddress(
+        GetModuleHandleW(L"kernel32.dll"), "IsWow64Process");
+    if (pWow64Process)
+    {
+        BOOL isWow = FALSE;
+        if (pWow64Process(processHandle, &isWow))
+            return isWow ? TargetBitness::X86 : TargetBitness::X64;
+    }
 
-    return base;
+    // Hiçbiri yok: injector x86 ise hedefi x86 varsay (KO istemcisi 32-bit)
+#ifdef _WIN64
+    return TargetBitness::X64;
+#else
+    return TargetBitness::X86;
+#endif
+}
+
+namespace
+{
+    struct LdrOffsets
+    {
+        DWORD PebLdr;              // PEB -> Ldr
+        DWORD ListHead[3];         // InLoadOrder / InMemoryOrder / InInitializationOrder
+        DWORD EntryLink[3];        // entry içindeki karşılıkları
+        DWORD DllBase;             // LDR_DATA_TABLE_ENTRY -> DllBase
+        DWORD BaseDllName;         // LDR_DATA_TABLE_ENTRY -> BaseDllName (UNICODE_STRING)
+        DWORD PtrSize;
+    };
+
+    constexpr LdrOffsets OffsetsX86 = {
+        0x0C, { 0x0C, 0x14, 0x1C }, { 0x00, 0x08, 0x10 }, 0x18, 0x2C, 4
+    };
+
+    constexpr LdrOffsets OffsetsX64 = {
+        0x18, { 0x10, 0x20, 0x30 }, { 0x00, 0x10, 0x20 }, 0x30, 0x58, 8
+    };
 }
 
 bool RemoteUnlinkModule(Process& proc, uintptr_t modBase, const wchar_t* nameTag)
@@ -160,17 +219,12 @@ bool RemoteUnlinkModule(Process& proc, uintptr_t modBase, const wchar_t* nameTag
         return false;
     }
 
-    const DWORD PebLdrOffset = 0x0C; // x86 PEB+0x0C -> Ldr
-    struct LdrCtx {
-        DWORD LdrListOffset;
-        DWORD EntryListOffset;
-        const wchar_t* Name;
-    };
-    LdrCtx lists[] = {
-        { 0x0C, 0x00, L"InLoadOrderModuleList" },
-        { 0x14, 0x08, L"InMemoryOrderModuleList" },
-        { 0x1C, 0x10, L"InInitializationOrderModuleList" }
-    };
+    const LdrOffsets off = DetectTargetBitness(proc.core().handle()) == TargetBitness::X86
+                               ? OffsetsX86 : OffsetsX64;
+
+    InternalLog(L"[*] RemoteUnlinkModule: hedef %s, PEB.Ldr +0x%X, DllBase +0x%X",
+        DetectTargetBitness(proc.core().handle()) == TargetBitness::X86 ? L"x86" : L"x64",
+        off.PebLdr, off.DllBase);
 
     PROCESS_BASIC_INFORMATION pbi = {};
     ULONG rl = 0;
@@ -183,23 +237,23 @@ bool RemoteUnlinkModule(Process& proc, uintptr_t modBase, const wchar_t* nameTag
         return false;
     }
 
-    uintptr_t peb = (uintptr_t)pbi.PebBaseAddress;
+    uintptr_t peb = reinterpret_cast<uintptr_t>(pbi.PebBaseAddress);
     uintptr_t ldrPtr = 0;
     SIZE_T rd = 0;
 
-    if (!ReadProcessMemory(proc.core().handle(), (LPCVOID)(peb + PebLdrOffset), &ldrPtr, sizeof(ldrPtr), &rd) || !ldrPtr)
+    if (!ReadProcessMemory(proc.core().handle(), (LPCVOID)(peb + off.PebLdr), &ldrPtr, sizeof(ldrPtr), &rd) || !ldrPtr)
     {
         InternalLog(L"[-] RemoteUnlinkModule: PEB_LDR_DATA okunamadi.");
         return false;
     }
 
-    InternalLog(L"[*] Remote PEB taraniyor (PEB: 0x%p, Ldr: 0x%p, Hedef Base: 0x%p)...", 
+    InternalLog(L"[*] Remote PEB taraniyor (PEB: 0x%p, Ldr: 0x%p, Hedef Base: 0x%p)...",
         (void*)peb, (void*)ldrPtr, (void*)modBase);
 
     bool any = false;
-    for (const auto& ctx : lists)
+    for (int li = 0; li < 3; ++li)
     {
-        uintptr_t listHead = ldrPtr + ctx.LdrListOffset;
+        uintptr_t listHead = ldrPtr + off.ListHead[li];
         uintptr_t current = 0;
 
         if (!ReadProcessMemory(proc.core().handle(), (LPCVOID)listHead, &current, sizeof(current), &rd) || !current)
@@ -208,28 +262,29 @@ bool RemoteUnlinkModule(Process& proc, uintptr_t modBase, const wchar_t* nameTag
         int guard = 0;
         while (current != listHead && current != 0 && guard++ < 512)
         {
-            uintptr_t entryBase = current - ctx.EntryListOffset;
+            uintptr_t entryBase = current - off.EntryLink[li];
 
             uintptr_t readBase = 0;
-            // 0x18 offset x86 LDR_DATA_TABLE_ENTRY -> DllBase
-            if (!ReadProcessMemory(proc.core().handle(), (LPCVOID)(entryBase + 0x18), &readBase, sizeof(readBase), &rd))
+            if (!ReadProcessMemory(proc.core().handle(), (LPCVOID)(entryBase + off.DllBase),
+                                   &readBase, sizeof(readBase), &rd))
                 break;
 
             if (readBase == modBase)
             {
                 uintptr_t flink = 0, blink = 0;
                 ReadProcessMemory(proc.core().handle(), (LPCVOID)(current + 0), &flink, sizeof(flink), &rd);
-                ReadProcessMemory(proc.core().handle(), (LPCVOID)(current + 4), &blink, sizeof(blink), &rd);
+                ReadProcessMemory(proc.core().handle(), (LPCVOID)(current + off.PtrSize), &blink, sizeof(blink), &rd);
 
                 SIZE_T bw = 0;
                 WriteProcessMemory(proc.core().handle(), (LPVOID)(blink + 0), &flink, sizeof(flink), &bw);
-                WriteProcessMemory(proc.core().handle(), (LPVOID)(flink + 4), &blink, sizeof(blink), &bw);
+                WriteProcessMemory(proc.core().handle(), (LPVOID)(flink + off.PtrSize), &blink, sizeof(blink), &bw);
 
-                DWORD zero[2] = { 0, 0 };
-                WriteProcessMemory(proc.core().handle(), (LPVOID)current, zero, sizeof(zero), &bw);
+                std::vector<uint8_t> zero(off.PtrSize * 2, 0);
+                WriteProcessMemory(proc.core().handle(), (LPVOID)current, zero.data(), zero.size(), &bw);
 
                 any = true;
-                InternalLog(L"    [+] %s listesinden '%s' (0x%p) basariyla unlinked.", ctx.Name, nameTag, (void*)modBase);
+                InternalLog(L"    [+] Liste[%d] (base 0x%p) uzerinden '%s' (0x%p) unlinked.",
+                    li, (void*)entryBase, nameTag, (void*)modBase);
                 break;
             }
 
@@ -238,4 +293,271 @@ bool RemoteUnlinkModule(Process& proc, uintptr_t modBase, const wchar_t* nameTag
         }
     }
     return any;
+}
+
+uintptr_t ManualMapDll(Process& proc, const wchar_t* dllPath)
+{
+    InternalLog(L"[*] ManualMap: Haritalama baslatiliyor (DLL: %s)...", dllPath);
+
+    eLoadFlags flags = eLoadFlags::WipeHeader;
+    if (NT_SUCCESS(Driver().EnsureLoaded()))
+        flags |= eLoadFlags::HideVAD;
+    else
+        InternalLog(L"[!] BlackBone driver yok — HideVAD devre disi. VAD'da gorunur olacak (F6).");
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto image = proc.mmap().MapImage(dllPath, flags);
+    auto t1 = std::chrono::steady_clock::now();
+    auto mapMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+    if (!image)
+    {
+        InternalLog(L"[-] MapImage basarisiz! NTSTATUS: 0x%08X", image.status);
+        return 0;
+    }
+
+    auto modInfo = image.result();
+    uintptr_t base = static_cast<uintptr_t>(modInfo->baseAddress);
+    InternalLog(L"[+] Manual Map tamamlandi. Base: 0x%p, Boyut: 0x%X (%lld ms)",
+        (void*)base, modInfo->size, (long long)mapMs);
+
+    return base;
+}
+
+// ============================================================================
+// Verify harness
+// ============================================================================
+namespace
+{
+    // C) BlackBone'dan bağımsız manuel Ldr yürüyüşü
+    bool ManualLdrContains(Process& proc, const wchar_t* name, TargetBitness bits)
+    {
+        const LdrOffsets off = bits == TargetBitness::X86 ? OffsetsX86 : OffsetsX64;
+        HANDLE h = proc.core().handle();
+        SIZE_T rd = 0;
+
+        PROCESS_BASIC_INFORMATION pbi = {};
+        ULONG rl = 0;
+        static auto NtQIP = (NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG))GetProcAddress(
+            GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+        if (!NtQIP || NtQIP(h, 0, &pbi, sizeof(pbi), &rl) != 0 || !pbi.PebBaseAddress)
+            return false;
+
+        uintptr_t peb = reinterpret_cast<uintptr_t>(pbi.PebBaseAddress);
+        uintptr_t ldrPtr = 0;
+        if (!ReadProcessMemory(h, (LPCVOID)(peb + off.PebLdr), &ldrPtr, sizeof(ldrPtr), &rd) || !ldrPtr)
+            return false;
+
+        uintptr_t listHead = ldrPtr + off.ListHead[0]; // InLoadOrder yeterli
+        uintptr_t current = 0;
+        if (!ReadProcessMemory(h, (LPCVOID)listHead, &current, sizeof(current), &rd))
+            return false;
+
+        int guard = 0;
+        while (current != listHead && current != 0 && guard++ < 1024)
+        {
+            uintptr_t entry = current - off.EntryLink[0];
+
+            UNICODE_STRING baseName = {};
+            if (ReadProcessMemory(h, (LPCVOID)(entry + off.BaseDllName),
+                                  &baseName, sizeof(baseName), &rd))
+            {
+                if (baseName.Length && baseName.Length <= 512 && baseName.Buffer)
+                {
+                    std::vector<wchar_t> buf(baseName.Length / sizeof(wchar_t) + 1, 0);
+                    if (ReadProcessMemory(h, baseName.Buffer, buf.data(), baseName.Length, &rd))
+                    {
+                        if (_wcsicmp(buf.data(), name) == 0)
+                            return true;
+                    }
+                }
+            }
+
+            if (!ReadProcessMemory(h, (LPCVOID)current, &current, sizeof(current), &rd))
+                break;
+        }
+        return false;
+    }
+
+    // B) Toolhelp snapshot (OS'un hedef PEB'ini okuduğu bağımsız kaynak)
+    bool ToolhelpContains(DWORD pid, const wchar_t* name)
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (snap == INVALID_HANDLE_VALUE) return false;
+
+        MODULEENTRY32W me = { sizeof(me) };
+        bool found = false;
+        if (Module32FirstW(snap, &me))
+        {
+            do
+            {
+                if (_wcsicmp(me.szModule, name) == 0) { found = true; break; }
+            } while (Module32NextW(snap, &me));
+        }
+        CloseHandle(snap);
+        return found;
+    }
+
+    // D) VAD taraması: executable region'larda MZ/PE imzası (VirtualQueryEx tabanlı;
+    //    bu BlackBone sürümünde VAD enumerasyon API'si yok)
+    void VadScan(HANDLE hProc, uintptr_t mappedBase, VerifyReport& report)
+    {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        uintptr_t addr = 0;
+
+        while (VirtualQueryEx(hProc, (LPCVOID)addr, &mbi, sizeof(mbi)) == sizeof(mbi))
+        {
+            uintptr_t regionBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            uintptr_t next = regionBase + mbi.RegionSize;
+
+            bool exec = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                                        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+
+            if (exec && mbi.RegionSize >= 0x1000)
+            {
+                if (mappedBase && mappedBase >= regionBase && mappedBase < next)
+                {
+                    report.VadPeSignatureFound = true;
+                    report.VadHitBase = regionBase;
+                    return;
+                }
+
+                // MZ + PE imzası kontrolü (sadece makul boyutlu region'lar)
+                if (mbi.RegionSize <= 64u * 1024u * 1024u)
+                {
+                    uint8_t head[0x400] = {};
+                    SIZE_T rd = 0;
+                    if (ReadProcessMemory(hProc, (LPCVOID)regionBase, head, sizeof(head), &rd) &&
+                        rd >= 0x40 && head[0] == 'M' && head[1] == 'Z')
+                    {
+                        uint32_t lfanew = *reinterpret_cast<uint32_t*>(&head[0x3C]);
+                        if (lfanew + 4 < sizeof(head) &&
+                            std::memcmp(&head[lfanew], "PE\0\0", 4) == 0)
+                        {
+                            report.VadPeSignatureFound = true;
+                            report.VadHitBase = regionBase;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if (next <= addr) break;
+            addr = next;
+        }
+    }
+
+    void WriteJsonReport(DWORD pid, const VerifyOptions& opts, VerifyReport& rep, TargetBitness bits)
+    {
+        std::wstring path = opts.ReportPath;
+        if (path.empty())
+        {
+            wchar_t tmp[MAX_PATH] = {};
+            GetTempPathW(MAX_PATH, tmp);
+            path = std::wstring(tmp) + L"ko_verify_report.json";
+        }
+
+        FILE* f = nullptr;
+        _wfopen_s(&f, path.c_str(), L"w, ccs=UTF-8");
+        if (!f) return;
+
+        fprintf(f,
+            "{\n"
+            "  \"pid\": %lu,\n"
+            "  \"targetBitness\": \"%s\",\n"
+            "  \"payloadName\": \"%ls\",\n"
+            "  \"mappedBase\": \"0x%llX\",\n"
+            "  \"peb_sources\": {\n"
+            "    \"blackbone_modules\": %s,\n"
+            "    \"toolhelp_snapshot\": %s,\n"
+            "    \"manual_ldr_walk\": %s\n"
+            "  },\n"
+            "  \"vad\": { \"pe_signature_found\": %s, \"hit_base\": \"0x%llX\" },\n"
+            "  \"liveness\": { \"alive\": %s, \"mapped_base_readable\": %s },\n"
+            "  \"payload_hidden_from_peb\": %s,\n"
+            "  \"verdict\": \"%s\"\n"
+            "}\n",
+            pid,
+            bits == TargetBitness::X86 ? "x86" : "x64",
+            opts.PayloadName.c_str(),
+            (unsigned long long)opts.MappedBase,
+            rep.InBlackBoneModules ? "true" : "false",
+            rep.InToolhelpSnapshot ? "true" : "false",
+            rep.InManualLdrWalk ? "true" : "false",
+            rep.VadPeSignatureFound ? "true" : "false",
+            (unsigned long long)rep.VadHitBase,
+            rep.ProcessAlive ? "true" : "false",
+            rep.MappedBaseReadable ? "true" : "false",
+            rep.PayloadHidden ? "true" : "false",
+            (rep.PayloadHidden && !rep.VadPeSignatureFound) ? "PASS"
+                : rep.PayloadHidden ? "PARTIAL (PEB temiz, VAD izi var)"
+                : "FAIL (PEB'de gorunur)");
+        fclose(f);
+        rep.ReportFilePath = path;
+    }
+}
+
+bool VerifyTargetProcess(Process& proc, const VerifyOptions& opts, VerifyReport& report)
+{
+    auto bits = DetectTargetBitness(proc.core().handle());
+    auto name = opts.PayloadName.empty() ? L"payload.dll" : opts.PayloadName.c_str();
+    DWORD pid = proc.core().pid();
+
+    InternalLog(L"[*] VERIFY basladi (PID: %lu, bitness: %s, payload: %s)",
+        pid, bits == TargetBitness::X86 ? L"x86" : L"x64", name);
+
+    // A) BlackBone module list
+    report.InBlackBoneModules = proc.modules().GetModule(name) != nullptr;
+
+    // B) Toolhelp
+    report.InToolhelpSnapshot = ToolhelpContains(pid, name);
+
+    // C) Manuel Ldr
+    report.InManualLdrWalk = ManualLdrContains(proc, name, bits);
+
+    // D) VAD
+    VadScan(proc.core().handle(), opts.MappedBase, report);
+
+    // Canlılık
+    {
+        HANDLE hProbe = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hProbe)
+        {
+            DWORD code = 0;
+            report.ProcessAlive = GetExitCodeProcess(hProbe, &code) && code == STILL_ACTIVE;
+            CloseHandle(hProbe);
+        }
+
+        if (opts.MappedBase)
+        {
+            uint16_t magic = 0;
+            SIZE_T rd = 0;
+            report.MappedBaseReadable = ReadProcessMemory(proc.core().handle(),
+                (LPCVOID)opts.MappedBase, &magic, 2, &rd) && rd == 2;
+        }
+    }
+
+    report.PayloadHidden = !report.InBlackBoneModules && !report.InToolhelpSnapshot &&
+                           !report.InManualLdrWalk;
+
+    InternalLog(L"[*] A) BlackBone modulleri : %s", report.InBlackBoneModules ? L"VAR" : L"yok");
+    InternalLog(L"[*] B) Toolhelp snapshot   : %s", report.InToolhelpSnapshot ? L"VAR" : L"yok");
+    InternalLog(L"[*] C) Manuel Ldr yuruyusu : %s", report.InManualLdrWalk ? L"VAR" : L"yok");
+    InternalLog(L"[*] D) VAD PE imzasi       : %s%s",
+        report.VadPeSignatureFound ? L"VAR @ 0x" : L"yok",
+        report.VadPeSignatureFound ? L"" : L"");
+    if (report.VadPeSignatureFound)
+        InternalLog(L"    VAD hit base: 0x%p", (void*)report.VadHitBase);
+    InternalLog(L"[*] Canlilik: %s, MappedBase okunabilir: %s",
+        report.ProcessAlive ? L"EVET" : L"HAYIR",
+        report.MappedBaseReadable ? L"EVET" : L"HAYIR/bilinmiyor");
+
+    WriteJsonReport(pid, opts, report, bits);
+    InternalLog(L"[+] Rapor: %s", report.ReportFilePath.c_str());
+    InternalLog(L"[*] VERDICT: %s",
+        report.PayloadHidden && !report.VadPeSignatureFound ? L"PASS"
+            : report.PayloadHidden ? L"PARTIAL (PEB temiz, VAD izi)"
+            : L"FAIL (PEB'de gorunur)");
+
+    return report.PayloadHidden;
 }
