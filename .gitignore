@@ -22,6 +22,16 @@ ko_driver_trace.log
 ko_payload.log
 ko_verify_report.json
 
+# Lab cikalari (run_lab.ps1 ciktisi + geici deneme dosyalari)
+lab_out/
+ko_pid.txt
+ko_v.txt
+ko_v_err.txt
+ko_v_out.txt
+ko_cdb*.log
+modules_out.txt
+verify_out.txt
+
 # Object files
 *.obj
 *.lib
