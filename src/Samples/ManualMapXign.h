@@ -19,6 +19,23 @@ bool WaitForModuleXign(blackbone::Process& proc, const wchar_t* modName, DWORD t
 // Uzaktan PEB'den modül çıkar
 bool RemoteUnlinkModule(blackbone::Process& proc, uintptr_t modBase, const wchar_t* nameTag);
 
+// ============================================================================
+// XignCode heartbeat thread bypass (user-mode, driversız)
+//
+// x3.xem periyodik bütünlük taramasını kendi thread'leri üzerinde koşar.
+// Start address'leri x3.xem aralığında olan thread'ler bulunur, NtSuspendThread
+// ile dondurulur → map penceresi heartbeat'siz geçer → resume.
+// Watchdog riski: suspend penceresi kısa tutulur (map ~18ms).
+// ============================================================================
+struct XignThreads
+{
+    DWORD Suspended{ 0 };
+    std::vector<DWORD> Tids;
+};
+
+XignThreads SuspendXignThreads(blackbone::Process& proc, uintptr_t x3base, uintptr_t x3size);
+void ResumeXignThreads(blackbone::Process& proc, const XignThreads& xt);
+
 // Hedef process bitness tespiti (F4 fix: unlink ofsetleri x86/x64 ayrımı)
 enum class TargetBitness { X86, X64 };
 TargetBitness DetectTargetBitness(HANDLE processHandle);

@@ -209,11 +209,26 @@ namespace XignSamples
         if (x3Found)
         {
             auto x3mod = proc.modules().GetModule(L"x3.xem");
+            if (!x3mod)
+                x3mod = proc.modules().GetModule(L"x3.xem", Sections);
             if (x3mod)
             {
                 x3base = static_cast<uintptr_t>(x3mod->baseAddress);
                 Log(L"[+] Found x3.xem @ 0x%p (size: 0x%X)", (void*)x3mod->baseAddress, x3mod->size);
             }
+        }
+
+        // Step 4b: Heartbeat freeze — x3.xem thread'lerini dondur (driversiz
+        // user-mode bypass). Map penceresi heartbeat'siz geçer; resume map +
+        // unlink sonrası yapılır.
+        XignThreads hb;
+        if (x3base)
+        {
+            auto x3mod2 = proc.modules().GetModule(L"x3.xem");
+            if (!x3mod2) x3mod2 = proc.modules().GetModule(L"x3.xem", Sections);
+            uintptr_t x3size = x3mod2 ? x3mod2->size : 0x540000;   // bilinen boyut fallback
+            Log(L"[*] HB: heartbeat freeze deneniyor (x3.xem thread'leri, size=0x%X)...", (unsigned)x3size);
+            hb = SuspendXignThreads(proc, x3base, x3size);
         }
 
         // Step 5: Process synchronization (sadece UnlinkX3 gerekliyse suspend)
@@ -241,6 +256,15 @@ namespace XignSamples
         result.FailedStep = InjectionStep::MappingImage;
         Log(L"[*] Executing BlackBone manual map...");
         uintptr_t mappedBase = ManualMapDll(proc, absDllPath.c_str());
+
+        // HB resume: map bitti (başarılı/başarısız fark etmez) — dondurulan
+        // xign thread'leri hemen uysun, suspend penceresi kısa kalsın
+        if (hb.Suspended > 0)
+        {
+            Log(L"[*] HB: xign thread'leri resume ediliyor...");
+            ResumeXignThreads(proc, hb);
+        }
+
         if (!mappedBase)
         {
             result.StatusMessage = L"ManualMapDll failed to map image.";

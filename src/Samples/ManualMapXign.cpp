@@ -179,6 +179,146 @@ bool ResumeProcessXign(Process& proc)
 }
 
 // ============================================================================
+// XignCode heartbeat thread bypass (user-mode, driversiz)
+//
+// x3.xem periyodik bütünlük taramasını kendi thread'leri üzerinde koşar.
+// Start address'leri x3.xem aralığında olan thread'ler (Thread32First/Next +
+// NtQueryInformationThread class 9) NtSuspendThread ile dondurulur → map
+// penceresi heartbeat'siz geçer → resume.
+//
+// Not — NtSuspendProcess'ten farkı: process suspend tüm thread'leri (game
+// thread'leri dahil) dondurur; heartbeat freeze SADECE xign thread'lerini
+// durdurur, oyun akışı devam eder. Watchdog riski düşük çünkü pencere ~50ms.
+//
+// Resume'te ref-count dikkati: NtSuspendThread her çağrıda count++ eder;
+// Suspend'de döndürülen count değeriyle resume edilir (1 kez NtResumeThread
+// 2 kere NtSuspendThread'e denk gelirse count yanlış olur → her TID için
+// suspend-count saklanır, resume'da o kadar kez NtResumeThread çağrılır).
+// ============================================================================
+namespace
+{
+    // winternl.h'de olmayan enum — Windows SDK'da da tanımlı değil (yalnızca
+    // wdm.h / PSDK içi). 9 = ThreadQuerySetWin32StartAddress.
+    enum : int { XIGN_ThreadQuerySetWin32StartAddress = 9 };
+
+    using FnNtQueryInformationThread = NTSTATUS(NTAPI*)(
+        HANDLE, int, PVOID, ULONG, PULONG);
+    using FnNtSuspendThread = NTSTATUS(NTAPI*)(HANDLE, PULONG);
+    using FnNtResumeThread = NTSTATUS(NTAPI*)(HANDLE, PULONG);
+
+    struct XignThreadEntry
+    {
+        HANDLE hThread;
+        ULONG  SuspendCount;
+    };
+    std::vector<XignThreadEntry> g_xignThreads;   // resume için
+}
+
+XignThreads SuspendXignThreads(blackbone::Process& proc, uintptr_t x3base, uintptr_t x3size)
+{
+    XignThreads xt;
+    g_xignThreads.clear();
+
+    if (!x3base)
+    {
+        DiagLog(L"[-] HB: x3.xem base yok — heartbeat freeze atlandi.");
+        return xt;
+    }
+
+    static auto NtQueryInformationThread = (FnNtQueryInformationThread)GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+    static auto NtSuspendThread = (FnNtSuspendThread)GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "NtSuspendThread");
+    if (!NtQueryInformationThread || !NtSuspendThread)
+    {
+        DiagLog(L"[-] HB: NtQueryInformationThread/NtSuspendThread bulunamadi.");
+        return xt;
+    }
+
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (hSnap == INVALID_HANDLE_VALUE)
+    {
+        DiagLog(L"[-] HB: Thread32Snapshot basarisiz (err=%lu).", GetLastError());
+        return xt;
+    }
+
+    THREADENTRY32 te = { sizeof(te) };
+    bool snapOk = Thread32First(hSnap, &te);
+    while (snapOk)
+    {
+        if (te.th32OwnerProcessID == GetCurrentProcessId() ||
+            te.th32OwnerProcessID == proc.core().pid())
+        {
+            // Hedef process'in thread'i (proc.core().pid() esas; GetCurrentProcessId
+            // sleeper testinde kendisi olabilir)
+            HANDLE hT = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
+                                   FALSE, te.th32ThreadID);
+            if (hT)
+            {
+                uintptr_t startAddr = 0;
+                if (NT_SUCCESS(NtQueryInformationThread(hT, XIGN_ThreadQuerySetWin32StartAddress,
+                                                        &startAddr, sizeof(startAddr), nullptr)))
+                {
+                    if (startAddr >= x3base && startAddr < x3base + x3size)
+                    {
+                        ULONG count = 0;
+                        NTSTATUS st = NtSuspendThread(hT, &count);
+                        if (NT_SUCCESS(st))
+                        {
+                            xt.Tids.push_back(te.th32ThreadID);
+                            g_xignThreads.push_back({ hT, count });
+                            xt.Suspended++;
+                            DiagLog(L"[+] HB: thread TID=%lu start=0x%p donduruldu (count=%lu).",
+                                te.th32ThreadID, (void*)startAddr, count);
+                        }
+                        else
+                        {
+                            DiagLog(L"[!] HB: TID=%lu suspend fail (0x%08X).",
+                                te.th32ThreadID, st);
+                            CloseHandle(hT);
+                            continue;
+                        }
+                    }
+                    else CloseHandle(hT);
+                }
+                else CloseHandle(hT);
+            }
+        }
+        snapOk = Thread32Next(hSnap, &te);
+    }
+    CloseHandle(hSnap);
+
+    DiagLog(L"[*] HB: heartbeat freeze tamam — %d thread donduruldu "
+            "(x3.xem 0x%p..0x%p).", xt.Suspended, (void*)x3base, (void*)(x3base + x3size));
+    InternalLog(L"[*] HB: %d xign thread donduruldu.", xt.Suspended);
+    return xt;
+}
+
+void ResumeXignThreads(blackbone::Process& proc, const XignThreads& xt)
+{
+    (void)proc;
+    static auto NtResumeThread = (FnNtResumeThread)GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "NtResumeThread");
+    if (!NtResumeThread)
+    {
+        DiagLog(L"[-] HB: NtResumeThread bulunamadi — TID'ler elle resume edilmeli!");
+        return;
+    }
+
+    int resumed = 0;
+    for (auto& e : g_xignThreads)
+    {
+        for (ULONG i = 0; i < e.SuspendCount; ++i)
+            NtResumeThread(e.hThread, nullptr);
+        CloseHandle(e.hThread);
+        resumed++;
+    }
+    DiagLog(L"[+] HB: %d thread resume edildi.", resumed);
+    InternalLog(L"[+] HB: %d xign thread resume edildi.", resumed);
+    g_xignThreads.clear();
+}
+
+// ============================================================================
 // F4 fix: hedef bitness tespiti + bitness-bazlı PEB ofsetleri
 // ============================================================================
 TargetBitness DetectTargetBitness(HANDLE processHandle)
