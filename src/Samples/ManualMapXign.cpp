@@ -522,6 +522,47 @@ uintptr_t ManualMapDll(Process& proc, const wchar_t* dllPath)
 }
 
 // ============================================================================
+// Bellekten map (SkySeal): düz PE diskte değil — unseal edilmiş buffer map'lenir
+// ============================================================================
+uintptr_t ManualMapDllBuffer(Process& proc, const void* image, size_t size)
+{
+    DiagLog(L"[*] ManualMap: bellekten haritalama (boyut: 0x%X)...", (unsigned)size);
+
+    eLoadFlags flags = eLoadFlags::WipeHeader;
+    if (NT_SUCCESS(Driver().EnsureLoaded()))
+        flags |= eLoadFlags::HideVAD;
+    else
+    {
+        DiagLog(L"[!] BlackBone driver yok — HideVAD devre disi. VAD'da gorunur olacak (F6).");
+        InternalLog(L"[!] BlackBone driver yok — HideVAD devre disi. VAD'da gorunur olacak (F6).");
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    // asImage=false: buffer normal PE layout'ta (section'lar değil, disk imajı)
+    auto image_res = proc.mmap().MapImage(size, const_cast<void*>(image), false, flags);
+    auto t1 = std::chrono::steady_clock::now();
+    auto mapMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+    if (!image_res)
+    {
+        DiagLog(L"[-] MapImage(buffer) basarisiz! NTSTATUS: 0x%08X (%lld ms)",
+            image_res.status, (long long)mapMs);
+        DiagLog(L"[-] Aciklama: %s", Utils::GetErrorDescription(image_res.status).c_str());
+        InternalLog(L"[-] MapImage(buffer) basarisiz! NTSTATUS: 0x%08X (detay: C:\\ko_diag.log)", image_res.status);
+        return 0;
+    }
+
+    auto modInfo = image_res.result();
+    uintptr_t base = static_cast<uintptr_t>(modInfo->baseAddress);
+    DiagLog(L"[+] Manual Map (bellek) tamamlandi. Base: 0x%p, Boyut: 0x%X (%lld ms)",
+        (void*)base, modInfo->size, (long long)mapMs);
+    InternalLog(L"[+] Manual Map (bellek) tamamlandi. Base: 0x%p, Boyut: 0x%X (%lld ms)",
+        (void*)base, modInfo->size, (long long)mapMs);
+
+    return base;
+}
+
+// ============================================================================
 // Verify harness
 // ============================================================================
 namespace

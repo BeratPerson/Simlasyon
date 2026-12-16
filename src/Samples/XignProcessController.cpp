@@ -1,5 +1,6 @@
 #include "XignProcessController.hpp"
 #include "ManualMapXign.h"
+#include "SkySeal.hpp"
 #include "BlackBone/Process/Process.h"
 #include "BlackBone/ManualMap/MMap.h"
 #include "BlackBone/DriverControl/DriverControl.h"
@@ -255,8 +256,38 @@ namespace XignSamples
 
         // Step 6: Perform Manual Map
         result.FailedStep = InjectionStep::MappingImage;
-        Log(L"[*] Executing BlackBone manual map...");
-        uintptr_t mappedBase = ManualMapDll(proc, absDllPath.c_str());
+
+        // .kosk → Skycryptor sealed payload: ECIES decapsulate + AES decrypt
+        // (bellekte) → MapImage(size, buffer). Düz PE diske hiç inmez.
+        uintptr_t mappedBase = 0;
+        {
+            size_t dot = absDllPath.find_last_of(L'.');
+            std::wstring ext = (dot != std::wstring::npos &&
+                                dot + 1 > absDllPath.find_last_of(L'\\'))
+                                 ? absDllPath.substr(dot) : std::wstring();
+            if (_wcsicmp(ext.c_str(), L".kosk") == 0)
+            {
+                Log(L"[*] Sealed payload (.kosk) — unseal + bellek map...");
+                std::vector<uint8_t> plain;
+                std::wstring uerr;
+                mappedBase = 0;
+                if (SkySeal::UnsealFile(absDllPath, plain, uerr))
+                {
+                    Log(L"[+] Unseal OK: %zu B duz PE (disk artefakti yok)", plain.size());
+                    mappedBase = ManualMapDllBuffer(proc, plain.data(), plain.size());
+                }
+                else
+                {
+                    result.StatusMessage = L"SkySeal unseal failed: " + uerr;
+                    Log(L"[-] %s", result.StatusMessage.c_str());
+                }
+            }
+            else
+            {
+                Log(L"[*] Executing BlackBone manual map...");
+                mappedBase = ManualMapDll(proc, absDllPath.c_str());
+            }
+        }
 
         // HB resume: map bitti (başarılı/başarısız fark etmez) — dondurulan
         // xign thread'leri hemen uysun, suspend penceresi kısa kalsın

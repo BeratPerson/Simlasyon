@@ -43,6 +43,9 @@ TargetBitness DetectTargetBitness(HANDLE processHandle);
 // Manual Map ile DLL enjekte et
 uintptr_t ManualMapDll(blackbone::Process& proc, const wchar_t* dllPath);
 
+// Bellekten manual map (SkySeal .kosk unseal sonrası — düz PE diskte yok)
+uintptr_t ManualMapDllBuffer(blackbone::Process& proc, const void* image, size_t size);
+
 // Suspend/resume (instrumented — pencere süreleri loglanır, F5 teşhisi)
 bool SuspendProcessXign(blackbone::Process& proc);
 bool ResumeProcessXign(blackbone::Process& proc);

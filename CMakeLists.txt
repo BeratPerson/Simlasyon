@@ -49,6 +49,45 @@ else()
         "${BLACKBONE_ROOT}/3rd_party/DIA/lib/diaguids.lib" ole32)
 endif()
 
+# ============================================================================
+# Skycryptor (cryptomagic) — ECIES-KEM: secp256k1 capsule + 32B simetrik key
+#
+#   mbedcrypto  - mbedtls 2.7.5 kaynaktan static (ecp/sha256/pkcs5/aes/cipher)
+#   skycryptor  - cryptomagic C++ kaynaklari (Proxy_C API + ECPoint/ECScalar)
+#
+# Kullanim: payload.dll "seal" (ko_seal) → capsule + AES-256-CBC sarilir
+# (.kosk). Injector private key ile decapsulate edip duz PE'yi DISKE
+# INMEZ, bellekten MapImage(size, buffer) ile map eder.
+# ============================================================================
+set(MBEDTLS_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls)
+set(SKYCRYPTOR_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cryptomagic)
+
+# mbedtls: library/*.c toplanir (net_sockets/ssl obj'leri sadece referans
+# edilirse çekilir; static lib'de zararsiz). Config: include/mbedtls/config.h
+file(GLOB MBEDTLS_CRYPTO_SRC ${MBEDTLS_ROOT}/library/*.c)
+add_library(mbedcrypto STATIC ${MBEDTLS_CRYPTO_SRC})
+target_include_directories(mbedcrypto PUBLIC
+    ${MBEDTLS_ROOT}/include
+    ${MBEDTLS_ROOT}/library)
+if(MSVC)
+    target_compile_options(mbedcrypto PRIVATE /w)   # vendor: warning sessiz
+    target_compile_definitions(mbedcrypto PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
+add_library(skycryptor STATIC
+    ${SKYCRYPTOR_ROOT}/src/Proxy_C.cpp
+    ${SKYCRYPTOR_ROOT}/src/ECPoint.cpp
+    ${SKYCRYPTOR_ROOT}/src/ECScalar.cpp
+    ${SKYCRYPTOR_ROOT}/src/Hasher.cpp
+    ${SKYCRYPTOR_ROOT}/src/MBED_TLS_VersionInfo.cpp
+    ${SKYCRYPTOR_ROOT}/src/VersionInfoMap.cpp
+    ${SKYCRYPTOR_ROOT}/src/ProxyLibException.cpp)
+target_include_directories(skycryptor PUBLIC
+    ${SKYCRYPTOR_ROOT}/include
+    ${SKYCRYPTOR_ROOT}/src
+    ${SKYCRYPTOR_ROOT}/src/include)
+target_link_libraries(skycryptor PUBLIC mbedcrypto)
+
 add_subdirectory(src/Dalga)
 add_subdirectory(src/Samples)
 

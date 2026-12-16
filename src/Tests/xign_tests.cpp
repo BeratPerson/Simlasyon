@@ -502,6 +502,81 @@ TEST(t13_resync_garbage)
 }
 
 // ============================================================================
+// T14-T15 — SkySeal: Skycryptor (cryptomagic) ECIES capsule + AES-256-CBC
+// sealed payload roundtrip (diskte düz PE kalmaması, ROADMAP F6/Skycryptor)
+// ============================================================================
+#include "../Samples/SkySeal.hpp"
+
+TEST(t14_seal_unseal_roundtrip)
+{
+    // Sahte PE: 4 KB deterministik "random" gövde
+    std::vector<uint8_t> plain(4096);
+    uint32_t s = 0x12345678;
+    for (auto& b : plain) { s = s * 1664525u + 1013904223u; b = uint8_t(s >> 24); }
+    plain[0] = 'M'; plain[1] = 'Z';   // MZ imzası
+
+    std::vector<uint8_t> blob, sk32, out;
+    std::string err;
+    CHECK(SkySeal::SealBuffer(plain.data(), plain.size(), blob, sk32, err));
+    CHECK_EQ(blob.size() > plain.size(), true);   // capsule+IV+padding maliyeti
+    CHECK_EQ(sk32.size(), (size_t)32);
+    // private key > 0 (tümü sıfır olamaz)
+    bool nonzero = false;
+    for (auto b : sk32) nonzero |= (b != 0);
+    CHECK_EQ(nonzero, true);
+
+    // hex roundtrip (sk.txt yolu)
+    std::vector<uint8_t> fromHex;
+    CHECK(SkySeal::FromHex(SkySeal::ToHex(sk32.data(), sk32.size()), fromHex));
+    CHECK(fromHex == sk32);
+
+    // Unseal
+    CHECK(SkySeal::UnsealBuffer(blob.data(), blob.size(), sk32.data(), out, err));
+    CHECK_EQ(out.size(), plain.size());
+    CHECK_EQ(memcmp(out.data(), plain.data(), plain.size()), 0);
+
+    // İki ayrı seal farklı capsule üretir (random ephemeral keypair)
+    std::vector<uint8_t> blob2, sk32b, out2;
+    CHECK(SkySeal::SealBuffer(plain.data(), plain.size(), blob2, sk32b, err));
+    CHECK(blob != blob2);
+    CHECK(SkySeal::UnsealBuffer(blob2.data(), blob2.size(), sk32b.data(), out2, err));
+    CHECK_EQ(out2, plain);
+}
+
+TEST(t15_seal_tamper_and_badkey)
+{
+    std::vector<uint8_t> plain(1024);
+    for (size_t i = 0; i < plain.size(); ++i) plain[i] = uint8_t(i * 7 + 3);
+
+    std::vector<uint8_t> blob, sk32, out;
+    std::string err;
+    CHECK(SkySeal::SealBuffer(plain.data(), plain.size(), blob, sk32, err));
+
+    // 1) ciphertext ortasında 1 bayt flip → SHA-256 mismatch yakalar
+    std::vector<uint8_t> tampered = blob;
+    tampered[tampered.size() / 2] ^= 0xFF;
+    CHECK(!SkySeal::UnsealBuffer(tampered.data(), tampered.size(), sk32.data(), out, err));
+
+    // 2) yanlış private key → decapsulate farklı simetrik key → pad/sha fail
+    std::vector<uint8_t> wrongKey(32, 0);
+    wrongKey[31] = 1;
+    CHECK(!SkySeal::UnsealBuffer(blob.data(), blob.size(), wrongKey.data(), out, err));
+
+    // 3) bozuk magic
+    std::vector<uint8_t> badMagic = blob;
+    badMagic[0] = 'X';
+    CHECK(!SkySeal::UnsealBuffer(badMagic.data(), badMagic.size(), sk32.data(), out, err));
+
+    // 4) truncated blob
+    CHECK(!SkySeal::UnsealBuffer(blob.data(), blob.size() - 20, sk32.data(), out, err));
+
+    // 5) FromHex reddi: tek karakterlik uzunluk + geçersiz char
+    std::vector<uint8_t> hx;
+    CHECK(!SkySeal::FromHex("abc", hx));
+    CHECK(!SkySeal::FromHex("zz", hx));
+}
+
+// ============================================================================
 int main()
 {
     printf("=== xign_tests ===\n");
@@ -520,6 +595,8 @@ int main()
     RUN(t11_feeder_reassembly);
     RUN(t12_echo_response);
     RUN(t13_resync_garbage);
+    RUN(t14_seal_unseal_roundtrip);
+    RUN(t15_seal_tamper_and_badkey);
     printf("=== %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

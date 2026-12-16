@@ -6,7 +6,7 @@ add_executable(xign_tests
     ${CMAKE_SOURCE_DIR}/src/Samples/ManualMapXign.cpp
     ${CMAKE_SOURCE_DIR}/src/Samples/GameMemory.cpp
 )
-target_link_libraries(xign_tests PRIVATE dalga_core BlackBoneIncludes)
+target_link_libraries(xign_tests PRIVATE dalga_core BlackBoneIncludes skycryptor)
 set_property(TARGET xign_tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 if(MSVC)
     target_compile_options(xign_tests PRIVATE /W3 /permissive-)

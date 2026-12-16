@@ -35,6 +35,7 @@ target_include_directories(ko_samples PRIVATE ${SAMPLES_INCLUDES})
 target_link_libraries(ko_samples PRIVATE
     BlackBoneIncludes
     dalga_core
+    skycryptor
     comdlg32
 )
 set_property(TARGET ko_samples PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -58,6 +59,7 @@ target_include_directories(ko_inject PRIVATE ${SAMPLES_INCLUDES})
 target_link_libraries(ko_inject PRIVATE
     BlackBoneIncludes
     dalga_core
+    skycryptor
 )
 set_property(TARGET ko_inject PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
@@ -76,6 +78,14 @@ add_library(ko_payload SHARED
 
 target_include_directories(ko_payload PRIVATE ${SAMPLES_INCLUDES})
 target_link_libraries(ko_payload PRIVATE user32 gdi32 ws2_32)
+
+# HB responder recv hook'u — A/B test: -DKO_PAYLOAD_HB_RESPONDER=OFF ile
+# derlenen payload HB hook'suz gidip oyun açılıyor mu? (x3 timeout teorisi B
+# vs recv hook teorisi A ayrımı)
+option(KO_PAYLOAD_HB_RESPONDER "payload.cpp: ws2_32 recv/WSARecv HB responder hook" ON)
+if(NOT KO_PAYLOAD_HB_RESPONDER)
+    target_compile_definitions(ko_payload PRIVATE PAYLOAD_HB_RESPONDER=0)
+endif()
 set_property(TARGET ko_payload PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set_target_properties(ko_payload PROPERTIES OUTPUT_NAME "payload" PREFIX "")
 
@@ -85,4 +95,16 @@ if(MSVC)
     # Not: payload x86 CRT'siz hedeflenmişti (ROADMAP Faz 0.4) ama dllmain'de
     # __try/__except + CRT sembol bağımlılığı var; şimdilik normal CRT ile
     # link ediliyor. Gerçek minimal-CRT geçişi payload'ı yeniden yazınca gelecek.
+endif()
+
+# ---------------------------------------------------------------------------
+# ko_seal — Skycryptor sealed payload packer (payload.dll → .kosk + sk.txt)
+# ---------------------------------------------------------------------------
+add_executable(ko_seal SealTool.cpp)
+
+target_link_libraries(ko_seal PRIVATE skycryptor)
+set_property(TARGET ko_seal PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+if(MSVC)
+    target_compile_options(ko_seal PRIVATE /W4 /permissive-)
 endif()
