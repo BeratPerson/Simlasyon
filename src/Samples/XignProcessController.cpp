@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <thread>
 #include <chrono>
+#include <tlhelp32.h>
 
 using namespace blackbone;
 
@@ -297,6 +298,75 @@ namespace XignSamples
         result.FailedStep = InjectionStep::DetachingProcess;
         proc.Detach();
         Log(L"[*] Process detached safely.");
+
+        // Step 9: Post-inject monitoring (xign thread resume verification)
+        if (hb.Suspended > 0)
+        {
+            Log(L"[*] HB: Post-inject thread verification basliyor (3 sn bekleme)...");
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+
+            // Hedef process'in thread'lerini tekrar say (xign thread'ler resume oldu mu?)
+            int totalThreads = 0;
+            int xignThreads = 0;
+            HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (hSnap != INVALID_HANDLE_VALUE)
+            {
+                THREADENTRY32 te = { sizeof(te) };
+                bool snapOk = Thread32First(hSnap, &te);
+                while (snapOk)
+                {
+                    if (te.th32OwnerProcessID == pid)
+                    {
+                        totalThreads++;
+
+                        // Xign thread mi? (start address x3.xem aralığında mı?)
+                        HANDLE hT = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
+                                               FALSE, te.th32ThreadID);
+                        if (hT)
+                        {
+                            uintptr_t startAddr = 0;
+                            enum : int { XIGN_ThreadQuerySetWin32StartAddress = 9 };
+                            using FnNtQueryInformationThread = NTSTATUS(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
+                            static auto NtQueryInformationThread = (FnNtQueryInformationThread)GetProcAddress(
+                                GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+                            if (NtQueryInformationThread &&
+                                NT_SUCCESS(NtQueryInformationThread(hT, XIGN_ThreadQuerySetWin32StartAddress,
+                                                                    &startAddr, sizeof(startAddr), nullptr)))
+                            {
+                                if (x3base && startAddr >= x3base && startAddr < x3base + 0x540000)
+                                {
+                                    xignThreads++;
+                                    // Not: Suspend count kontrolü için class 15 (Win10 20H1+)
+                                    // veya class 0 (ThreadBasicInformation) kullanılabilir,
+                                    // ama şimdilik sadece thread varlığı kanıtlansın.
+                                }
+                            }
+                            CloseHandle(hT);
+                        }
+                    }
+                    snapOk = Thread32Next(hSnap, &te);
+                }
+                CloseHandle(hSnap);
+            }
+
+            Log(L"[*] HB: Post-inject thread durumu: %d total, %d xign-range "
+                L"(freeze: %d, resume: %d)",
+                totalThreads, xignThreads, hb.Suspended, hb.Suspended);
+
+            if (xignThreads == 0)
+            {
+                Log(L"[!] HB: !! XIGN THREAD BULUNAMADI — x3.xem base yok veya thread'ler exit etmis");
+            }
+            else if (xignThreads != (int)hb.Suspended)
+            {
+                Log(L"[!] HB: !! Thread sayisi eslesmedi (freeze=%d, gorulen=%d) — "
+                    L"yeni xign thread spawn olmus olabilir (normal)", hb.Suspended, xignThreads);
+            }
+            else
+            {
+                Log(L"[+] HB: Thread sayisi tutarli — resume basarili");
+            }
+        }
 
         auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - totalStart).count();

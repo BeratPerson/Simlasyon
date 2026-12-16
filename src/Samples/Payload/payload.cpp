@@ -425,15 +425,21 @@ static void WipePEHeader(HMODULE hSelf)
 
 // ============================================================================
 // Liveness / heartbeat monitor — 1 Hz tick + sayfa okunabilirlik + modül sayacı
+// + watchdog (drift, GUI health, suspend penceresi)
 // ============================================================================
-static void MonitorThread(HMODULE hSelf)
+static void MonitorThread(HMODULE /*hSelf*/)
 {
     LogWrite(L"[*] Monitor thread basladi (1 Hz tick).");
     ULONGLONG startTick = GetTickCount64();
+    ULONGLONG lastTick = startTick;
+    int consecutiveFail = 0;
 
     for (int tick = 0;; ++tick)
     {
         Sleep(1000);
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG drift = (now - lastTick) - 1000;
+        lastTick = now;
 
         // Kendi kod sayfası okunabilir mi? (unload/trim belirtisi)
         // NOT: hSelf+0 BlackBone WipeHeader ile DECOMMIT edilmis olabilir
@@ -461,17 +467,31 @@ static void MonitorThread(HMODULE hSelf)
             while (e != head && guard++ < 2048) { modCount++; e = e->Flink; }
         }
 
-        LogWrite(L"[HB] tick=%d uptime=%llus modules=%lu readable=%d",
-                 tick, (GetTickCount64() - startTick) / 1000, modCount, readable ? 1 : 0);
-
-        if (!readable)
+        // Watchdog: drift kontrolü (suspend penceresi, timer starvation, vb.)
+        if (drift > 2000)
         {
-            LogWrite(L"[HB] !! SAYFA OKUNAMIYOR — payload unload/trim edilmis olabilir");
-            break;
+            LogWrite(L"[HB] !! DRIFT: tick %d → %llu ms (beklenen 1000). Suspend/starvation supheli.",
+                     tick, (unsigned long long)drift);
         }
-        if (modCount == 0)
+
+        // Watchdog: consecutive fail (3+ kez readable=false veya modCount=0 → exit)
+        if (!readable || modCount == 0)
         {
-            LogWrite(L"[HB] !! MODUL SAYISI 0 — PEB okanamıyor veya surec oluyor");
+            consecutiveFail++;
+            LogWrite(L"[HB] !! FAIL #%d: readable=%d modCount=%lu", consecutiveFail, readable ? 1 : 0, modCount);
+        }
+        else
+        {
+            consecutiveFail = 0;
+        }
+
+        LogWrite(L"[HB] tick=%d uptime=%llus modules=%lu readable=%d drift=%llums",
+                 tick, (now - startTick) / 1000, modCount, readable ? 1 : 0,
+                 (unsigned long long)drift);
+
+        if (consecutiveFail >= 3)
+        {
+            LogWrite(L"[HB] !! 3 KEZ ARKA ARKA BASARISIZ — monitor thread cikis yapiyor");
             break;
         }
     }
@@ -650,21 +670,39 @@ static void GuiThread(HMODULE hSelf)
     UpdateWindow(hWnd);
     LogWrite(L"[+] GUI: pencere gorunur (hwnd=0x%p).", (void*)hWnd);
 
+    // Watchdog: GetMessage loop health (her 10 sn'de bir timestamp)
+    ULONGLONG lastMsgPump = GetTickCount64();
+    int msgPumpCount = 0;
+
     // Message loop — payload yaşam döngüsü (worker da burada kalır artık)
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+
+        msgPumpCount++;
+
+        // Her 10 saniyede bir pump logla (drift/suspend kontrolü)
+        ULONGLONG now = GetTickCount64();
+        if (now - lastMsgPump > 10000)
+        {
+            LogWrite(L"[GUI] pump #%d, son 10s'de %d mesaj (drift=%llums)",
+                     msgPumpCount, msgPumpCount, (unsigned long long)(now - lastMsgPump));
+            lastMsgPump = now;
+            msgPumpCount = 0;
+        }
     }
 
-    LogWrite(L"[*] GUI: message loop cikti.");
+    LogWrite(L"[*] GUI: message loop cikti (toplam %d mesaj).", msgPumpCount);
 }
 
 // ============================================================================
 static DWORD WINAPI WorkerThread(LPVOID param)
 {
     HMODULE hSelf = (HMODULE)param;
+    ULONGLONG t0 = GetTickCount64();
+
     LogInit();
     LogWrite(L"==================================================");
     LogWrite(L"[*] ko_payload calisti (PID=%lu, TID=%lu)", GetCurrentProcessId(), GetCurrentThreadId());
@@ -672,7 +710,8 @@ static DWORD WINAPI WorkerThread(LPVOID param)
 
     // XignCode init + hash check dongusunun gecmesini bekle
     Sleep(PAYLOAD_DELAY_MS);
-    LogWrite(L"[*] Sleep %d ms tamamlandi — gizleme asamasina geciliyor", PAYLOAD_DELAY_MS);
+    LogWrite(L"[*] Sleep %d ms tamamlandi (%llums) — gizleme asamasina geciliyor",
+             PAYLOAD_DELAY_MS, (unsigned long long)(GetTickCount64() - t0));
 
     __try
     {
@@ -706,7 +745,12 @@ static DWORD WINAPI WorkerThread(LPVOID param)
 
         // Worker burada yaşar (payload yaşam döngüsü)
         LogWrite(L"[+] Payload aktif. GUI + monitor calisiyor.");
-        for (;;) Sleep(60000);
+        for (int wt = 0;; ++wt)
+        {
+            Sleep(60000); // 60 sn
+            LogWrite(L"[WRK] worker tick #%d (uptime=%llus)", wt + 1,
+                     (GetTickCount64() - (ULONGLONG)hSelf) / 1000);
+        }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -726,12 +770,21 @@ extern "C" BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVO
 
         // Erken kanit: DllMain calisti mi? (worker thread olse bile iz birak)
         LogInit();
+        LogWrite(L"==================================================");
         LogWrite(L"[+] DllMain ATTACH (hModule=0x%p, tid=%lu, pid=%lu)",
                  hModule, GetCurrentThreadId(), GetCurrentProcessId());
+        LogWrite(L"[*] DllMain → WorkerThread olusturuluyor...");
 
         HANDLE hThread = CreateThread(nullptr, 0, WorkerThread, hModule, 0, nullptr);
-        if (hThread) CloseHandle(hThread);
-        else LogWrite(L"[-] DllMain: CreateThread BASARISIZ (err=%lu)", GetLastError());
+        if (hThread)
+        {
+            LogWrite(L"[+] Worker thread olusturuldu (TID=%lu)", GetThreadId(hThread));
+            CloseHandle(hThread);
+        }
+        else
+        {
+            LogWrite(L"[-] DllMain: CreateThread BASARISIZ (err=%lu)", GetLastError());
+        }
     }
     return TRUE;
 }
