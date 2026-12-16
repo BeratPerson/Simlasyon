@@ -330,6 +330,178 @@ TEST(t9_transport_only_ready)
 }
 
 // ============================================================================
+// T10-T13 — HbProto: capture.pcapng'den çıkarılan gerçek frame'ler üzerinde
+// wire protokolü doğrulaması (XIGNCODE HB responder, ROADMAP F3 ağ tarafı)
+// ============================================================================
+#include "../Samples/Payload/HbProto.hpp"
+
+// capture.pcapng 185.157.40.5:15001 — ham frame'ler (lab_out/hb_frames.txt)
+static const char* kHexReq1 =
+    "aa55110201a1d676cb9d4a8e005706b1663085ee0a8099000ab705a8c5ba003ca8795bd5a8d0e540"
+    "edfc4f900455b7ea75564cbc7b5e3ecc44faf028364be00894ca9ac6f5fadd594f8eee87ffba6404cf2f963cdb88"
+    "9278187910a3ad8f7375b1118bd295e909f2b1c17692394a729134d72706aca75375e217b501f47915b648d7e63e22"
+    "e7e575247bb5b1907d2631764169dfe241df4536dcfc69eceed246e83ac54c1ac73fed8cd567579683fa590520f00a"
+    "72ec7cbbdaffef90183d96fc3772050767ff94448214ba09c5ba9ad57a5c297f62b344f70d37e56ea274e092b33d9a"
+    "48051932f5e5576358146f1351e1b27e61ba6710d3cdc550fc4156a7ff914188e9dd1b22c68cf251705d07ee854508"
+    "3ef0878e2f840b348d2885eb5bacef246bdda2f97ed117c7e25148520ba2b4807fc0717386b5ebd9ecd9dc042dc419"
+    "0aa5c99f936db038428fbd091b9f83fb49fb8b2c34efd6b0e83351e7d7a78d8d6646b3bce304d095d190feef780ac8"
+    "6910c44c564d74ec504280a7f7d71916f0cc8e99c697582cbe7a0163f9db1eea2500461e22e9461c8b19c6c14a3950"
+    "26913edc59be6592a50f25db07b49954092fb09316c97205453a912715c6e70969a87f495fbffad6330e97b6b4acd2"
+    "a63bad476685d9fdbffb390ebb4ebb9fbf7ca89324e05ef847257ba23152f79370ed7d0562b36dbe5f795f8d3d3eb9"
+    "dbe7f5b80b7ea27d96dba171a91c7d83365ec46419a9b98155aa";
+
+static const char* kHexK23 =
+    "aa55110001dcc72f9d93d73fee8161968fe8aa7cc255aa";
+
+static const char* kHexF39 =
+    "aa552100015656c7c53dfde7d7abe621afb3481b1b83354e2e5dc2b7853b57c37be453183255aa";
+
+// 462B TCP payload = 439B sync frame + 23B keepalive (capture: t=184.702)
+static const char* kHexSync462 =
+    "aa55b1010115c6c85cfe67a876471d68d5743e9de6feb09162edd4b904bbc3ac233b12fa98e472395f5b95d3f53b7"
+    "b5f3f8183814d93dc48de761b585ba0e3fb52a845703c7f95f3de512986c7136b0292a387298086efbcaf7fd7e349"
+    "4f53b1f3158af6fc9565d6202e6c37cfe5a2e9b354812ffbccc74d27fb31b1ce466a00e374f6816e01c846b569c67"
+    "cf81550c5d3cf0e6320d2379e2a2c9a1bf3e8fc7943d561c371deddd6faa44399324ace81b9a40e03b7c247dd1623"
+    "179273771148722945e9fa1cc5f395f418f6c33b64bc301f3cd30b8658c323da8b286513b786de385e46f9e053abd"
+    "1c479715340a9baa50da25da7cc07989345338e2df53c969e2b9f17c1f155a832076ba7d9701df41b92d81ddd601f"
+    "8bce7b1ce69bdc39255ce49dbaf587799b5866f0f596532814b1539bcb91b8d4f5dbb1c3d5917841320b569e4c139"
+    "06b0f6cfc11d0735b2917423c58723c215318c03b0df026e38c939af79a1e237e385b77f02abf4f422785bdfef7e2"
+    "6b4b247a4b0f8664a20ec530372b843d24b9932836aeea6baa75055e87efe452d33b4cb7876732aff16ef69f7d874"
+    "f838814f363aa7a57f62a1300590d3640467955aaaa5511000209dc95b40004e33a8f683e7db0b47c9e55aa";
+
+// t10 — WalkFrames: tek frame (23B) + birleşik frame'ler (439+23 = 462B)
+TEST(t10_walk_frames)
+{
+    uint8_t k23[64]; size_t n23 = HbProto::FromHex(kHexK23, k23, sizeof(k23));
+    CHECK_EQ(n23, (size_t)23);
+    CHECK_EQ(HbProto::FrameTotal(k23), (uint16_t)23);
+
+    int count = 0; uint16_t total0 = 0;
+    HbProto::WalkFrames(k23, n23, [&](size_t off, uint16_t total) {
+        CHECK_EQ(off, (size_t)0);
+        total0 = total; ++count;
+    });
+    CHECK_EQ(count, 1);
+    CHECK_EQ(total0, (uint16_t)23);
+
+    // 462B = 439B sync + 23B keepalive → 2 frame, sırayla
+    uint8_t sync[512]; size_t nSync = HbProto::FromHex(kHexSync462, sync, sizeof(sync));
+    CHECK_EQ(nSync, (size_t)462);
+    CHECK_EQ(HbProto::FrameTotal(sync), (uint16_t)439);
+
+    count = 0;
+    uint16_t totals[4] = {};
+    HbProto::WalkFrames(sync, nSync, [&](size_t off, uint16_t total) {
+        totals[count] = total;
+        ++count;
+    });
+    CHECK_EQ(count, 2);
+    CHECK_EQ(totals[0], (uint16_t)439);
+    CHECK_EQ(totals[1], (uint16_t)23);
+}
+
+// t11 — FrameFeeder: 535B challenge iki parça halinde gelir (200 + 335)
+TEST(t11_feeder_reassembly)
+{
+    uint8_t req[600]; size_t n = HbProto::FromHex(kHexReq1, req, sizeof(req));
+    CHECK_EQ(n, (size_t)535);
+    CHECK_EQ(HbProto::FrameTotal(req), (uint16_t)535);
+
+    HbProto::FrameFeeder feeder;
+
+    // Parça 1: 200B — frame eksik, frame üretilmemeli
+    int count = 0;
+    feeder.Feed(req, 200, [&](const uint8_t*, uint16_t) { ++count; });
+    CHECK_EQ(count, 0);
+    CHECK(feeder.TailLen() > 0);
+
+    // Parça 2: kalan 335B → tam frame oluşmalı
+    feeder.Feed(req + 200, 335, [&](const uint8_t* frame, uint16_t total) {
+        CHECK_EQ(total, (uint16_t)535);
+        CHECK(memcmp(frame, req, 535) == 0);
+        ++count;
+    });
+    CHECK_EQ(count, 1);
+
+    // Üç parça daha agresif: 7 + 528 (header tamam ama trailer eksik) + tam
+    HbProto::FrameFeeder f2;
+    count = 0;
+    f2.Feed(req, 7, [](const uint8_t*, uint16_t) {});      // sadece header+1
+    f2.Feed(req + 7, 521, [](const uint8_t*, uint16_t) {}); // 528'e kadar
+    CHECK_EQ(f2.TailLen() > 0 ? 1 : 0, 1);                  // hâlâ partial
+    f2.Feed(req + 528, 7, [&](const uint8_t*, uint16_t) { ++count; });
+    CHECK_EQ(count, 1);
+
+    // keepalive + 39B frame birleşik tek recv → 2 frame
+    uint8_t ka39[64]; size_t nka = HbProto::FromHex(kHexK23, ka39, sizeof(ka39));
+    uint8_t f39[64]; size_t nf39 = HbProto::FromHex(kHexF39, f39, sizeof(f39));
+    uint8_t both[128];
+    memcpy(both, ka39, nka);
+    memcpy(both + nka, f39, nf39);
+    HbProto::FrameFeeder f3;
+    count = 0;
+    f3.Feed(both, nka + nf39, [&](const uint8_t*, uint16_t) { ++count; });
+    CHECK_EQ(count, 2);
+    CHECK_EQ(f3.TailLen(), (size_t)0);
+}
+
+// t12 — IsHbFrame + BuildEchoResponse: gerçek REQ1 üzerinde
+TEST(t12_echo_response)
+{
+    uint8_t req[600]; size_t n = HbProto::FromHex(kHexReq1, req, sizeof(req));
+    CHECK(HbProto::IsHbFrame(req, n));
+
+    uint8_t echo[535] = {};
+    size_t en = HbProto::BuildEchoResponse(req, echo);
+    CHECK_EQ(en, (size_t)535);
+    CHECK(memcmp(echo, req, 535) == 0);   // ECHO modu: birebir
+    CHECK(HbProto::IsHbFrame(echo, en));
+
+    // keepalive 23B HB frame sayılmamalı
+    uint8_t k23[64]; size_t n23 = HbProto::FromHex(kHexK23, k23, sizeof(k23));
+    CHECK(!HbProto::IsHbFrame(k23, n23));
+}
+
+// t13 — Resync: şifreli gövde içinde sahte aa55 header pattern'i
+TEST(t13_resync_garbage)
+{
+    // Gerçek 535B gövdesi rastgele → içinde "aa55" geçen yerler sahte
+    // header sayılabilir. WalkFrames trailer doğrulasıyla atlamalı.
+    uint8_t req[600]; size_t n = HbProto::FromHex(kHexReq1, req, sizeof(req));
+
+    // Garbage + frame + garbage
+    uint8_t stream[1024];
+    size_t slen = 0;
+    memset(stream, 0xC3, 9);                       // başta garbage
+    stream[9] = 0xAA; stream[10] = 0x55; slen = 11; // sahte başlangıç (trailer yok)
+    memcpy(stream + slen, req, n); slen += n;
+    memset(stream + slen, 0x5A, 5); slen += 5;      // sonda garbage
+
+    int count = 0;
+    HbProto::WalkFrames(stream, slen, [&](size_t off, uint16_t total) {
+        CHECK_EQ(total, (uint16_t)535);
+        CHECK(memcmp(stream + off, req, 535) == 0);
+        ++count;
+    });
+    CHECK_EQ(count, 1);   // sahte aa55 frame sayılmadı, gerçek frame bulundu
+
+    // Sahte header: geçerli len ama GEÇİRSİZ trailer → atlanmalı
+    uint8_t fake[9] = { 0xAA, 0x55, 0x03, 0x00, 0x01, 0x41, 0x42, 0x43, 0x44 };
+    CHECK_EQ(HbProto::FrameTotal(fake), (uint16_t)9);       // 3 + 6
+    CHECK(!HbProto::HasValidTrailer(fake, 9));              // 43 44 ≠ 55 aa
+    int fc = 0;
+    HbProto::WalkFrames(fake, 9, [&](size_t, uint16_t) { ++fc; });
+    CHECK_EQ(fc, 0);
+
+    // Eksik frame: geçerli header+trailer ama buffer yarıyor → frame değil
+    uint8_t partial[7] = { 0xAA, 0x55, 0x03, 0x00, 0x01, 0x41, 0x42 };
+    CHECK_EQ(HbProto::FrameTotal(partial), (uint16_t)9);    // 9 > 7 → beklenir
+    fc = 0;
+    HbProto::WalkFrames(partial, 7, [&](size_t, uint16_t) { ++fc; });
+    CHECK_EQ(fc, 0);
+}
+
+// ============================================================================
 int main()
 {
     printf("=== xign_tests ===\n");
@@ -344,6 +516,10 @@ int main()
     RUN(t7_ea_buffer_structure);
     RUN(t8_mock_record_and_register);
     RUN(t9_transport_only_ready);
+    RUN(t10_walk_frames);
+    RUN(t11_feeder_reassembly);
+    RUN(t12_echo_response);
+    RUN(t13_resync_garbage);
     printf("=== %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

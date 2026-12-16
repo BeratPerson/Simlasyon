@@ -14,12 +14,16 @@
 //   PAYLOAD_DELAY_MS   → attach sonrası bekleme (varsayılan 3500)
 //   PAYLOAD_LOG_PATH   → log yolu (varsayılan C:\ko_payload.log, yoksa %TEMP%)
 // ============================================================================
+// NOT: winsock2, windows.h'tan ÖNCE gelmeli (winsock.h çakışması C4005/C2011)
+#include <winsock2.h>
 #include <windows.h>
 #include <winternl.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstdarg>
 #include "../KOSymbols.h"
+#include "HbProto.hpp"
+#include "HbResponder.hpp"
 
 #ifndef PAYLOAD_DELAY_MS
 #define PAYLOAD_DELAY_MS 3500
@@ -485,9 +489,11 @@ static void MonitorThread(HMODULE /*hSelf*/)
             consecutiveFail = 0;
         }
 
-        LogWrite(L"[HB] tick=%d uptime=%llus modules=%lu readable=%d drift=%llums",
+        LogWrite(L"[HB] tick=%d uptime=%llus modules=%lu readable=%d drift=%llums hb(ch=%ld resp=%ld)",
                  tick, (now - startTick) / 1000, modCount, readable ? 1 : 0,
-                 (unsigned long long)drift);
+                 (unsigned long long)drift,
+                 InterlockedAdd(&HbResponder::g_stats.challenges, 0) - 1,
+                 InterlockedAdd(&HbResponder::g_stats.responses, 0) - 1);
 
         if (consecutiveFail >= 3)
         {
@@ -722,6 +728,24 @@ static DWORD WINAPI WorkerThread(LPVOID param)
 #endif
 
         LogWrite(L"[+] Gizleme tamamlandi, monitor + worker baslatiliyor");
+
+        // ------------------------------------------------------------------
+        // XIGNCODE HB responder (F3 ağ tarafı — capture kanıtı HbProto.hpp):
+        // ws2_32 recv/WSARecv hook'la; sunucunun 535B challenge'ına echo
+        // yanıt ver, 30sn'de bir FIN/disconnect'i önle.
+        // PAYLOAD_HB_RESPONDER=0 ile derleme zamanında kapatılabilir.
+        // ------------------------------------------------------------------
+#ifndef PAYLOAD_HB_RESPONDER
+#define PAYLOAD_HB_RESPONDER 1
+#endif
+#if PAYLOAD_HB_RESPONDER
+        {
+            bool hbOk = HbResponder::Install([](const wchar_t* line) {
+                LogWrite(L"%ls", line);
+            });
+            LogWrite(L"[+] HB responder: %s", hbOk ? "AKTIF" : "KURULAMADI (loga bak)");
+        }
+#endif
 
         // Monitor thread
         HANDLE hMon = CreateThread(nullptr, 0,
