@@ -41,7 +41,8 @@ set_property(TARGET ko_samples PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<C
 set_property(TARGET ko_samples PROPERTY WIN32_EXECUTABLE TRUE)
 
 if(MSVC)
-    target_compile_options(ko_samples PRIVATE /W4 /permissive-)
+    target_compile_options(ko_samples PRIVATE /W4 /permissive- /Zi)
+    target_link_options(ko_samples PRIVATE "/DEBUG:FULL")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -61,7 +62,8 @@ target_link_libraries(ko_inject PRIVATE
 set_property(TARGET ko_inject PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 if(MSVC)
-    target_compile_options(ko_inject PRIVATE /W4 /permissive-)
+    target_compile_options(ko_inject PRIVATE /W4 /permissive- /Zi)
+    target_link_options(ko_inject PRIVATE "/DEBUG:FULL")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -78,7 +80,8 @@ set_property(TARGET ko_payload PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<C
 set_target_properties(ko_payload PROPERTIES OUTPUT_NAME "payload" PREFIX "")
 
 if(MSVC)
-    target_compile_options(ko_payload PRIVATE /W4 /permissive-)
+    target_compile_options(ko_payload PRIVATE /W4 /permissive- /Zi)
+    target_link_options(ko_payload PRIVATE "/DEBUG:FULL")
     # Not: payload x86 CRT'siz hedeflenmişti (ROADMAP Faz 0.4) ama dllmain'de
     # __try/__except + CRT sembol bağımlılığı var; şimdilik normal CRT ile
     # link ediliyor. Gerçek minimal-CRT geçişi payload'ı yeniden yazınca gelecek.

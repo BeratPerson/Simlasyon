@@ -417,7 +417,7 @@ namespace
             {
                 if (mappedBase && mappedBase >= regionBase && mappedBase < next)
                 {
-                    report.VadPeSignatureFound = true;
+                    report.VadMappedRegionFound = true;
                     report.VadHitBase = regionBase;
                     return;
                 }
@@ -457,41 +457,53 @@ namespace
             path = std::wstring(tmp) + L"ko_verify_report.json";
         }
 
-        FILE* f = nullptr;
-        _wfopen_s(&f, path.c_str(), L"w, ccs=UTF-8");
-        if (!f) return;
-
-        fprintf(f,
-            "{\n"
-            "  \"pid\": %lu,\n"
-            "  \"targetBitness\": \"%s\",\n"
-            "  \"payloadName\": \"%ls\",\n"
-            "  \"mappedBase\": \"0x%llX\",\n"
-            "  \"peb_sources\": {\n"
-            "    \"blackbone_modules\": %s,\n"
-            "    \"toolhelp_snapshot\": %s,\n"
-            "    \"manual_ldr_walk\": %s\n"
-            "  },\n"
-            "  \"vad\": { \"pe_signature_found\": %s, \"hit_base\": \"0x%llX\" },\n"
-            "  \"liveness\": { \"alive\": %s, \"mapped_base_readable\": %s },\n"
-            "  \"payload_hidden_from_peb\": %s,\n"
-            "  \"verdict\": \"%s\"\n"
-            "}\n",
+        // Not: "ccs=UTF-8" akışına fprintf (char) yazmak UCRT'de invalid-parameter
+        // → __fastfail(0xC0000409) ile patlıyor (validate_stream_is_ansi_if_required).
+        // Çözüm: JSON'u wide buffer'da kur, UTF-8'e çevir, binary modda fwrite.
+        wchar_t json[4096] = {};
+        swprintf(json, _countof(json),
+            L"{\n"
+            L"  \"pid\": %lu,\n"
+            L"  \"targetBitness\": \"%s\",\n"
+            L"  \"payloadName\": \"%ls\",\n"
+            L"  \"mappedBase\": \"0x%llX\",\n"
+            L"  \"peb_sources\": {\n"
+            L"    \"blackbone_modules\": %s,\n"
+            L"    \"toolhelp_snapshot\": %s,\n"
+            L"    \"manual_ldr_walk\": %s\n"
+            L"  },\n"
+            L"  \"vad\": { \"pe_signature_found\": %s, \"mapped_region_found\": %s, \"hit_base\": \"0x%llX\" },\n"
+            L"  \"liveness\": { \"alive\": %s, \"mapped_base_readable\": %s },\n"
+            L"  \"payload_hidden_from_peb\": %s,\n"
+            L"  \"verdict\": \"%s\"\n"
+            L"}\n",
             pid,
-            bits == TargetBitness::X86 ? "x86" : "x64",
+            bits == TargetBitness::X86 ? L"x86" : L"x64",
             opts.PayloadName.c_str(),
             (unsigned long long)opts.MappedBase,
-            rep.InBlackBoneModules ? "true" : "false",
-            rep.InToolhelpSnapshot ? "true" : "false",
-            rep.InManualLdrWalk ? "true" : "false",
-            rep.VadPeSignatureFound ? "true" : "false",
+            rep.InBlackBoneModules ? L"true" : L"false",
+            rep.InToolhelpSnapshot ? L"true" : L"false",
+            rep.InManualLdrWalk ? L"true" : L"false",
+            rep.VadPeSignatureFound ? L"true" : L"false",
+            rep.VadMappedRegionFound ? L"true" : L"false",
             (unsigned long long)rep.VadHitBase,
-            rep.ProcessAlive ? "true" : "false",
-            rep.MappedBaseReadable ? "true" : "false",
-            rep.PayloadHidden ? "true" : "false",
-            (rep.PayloadHidden && !rep.VadPeSignatureFound) ? "PASS"
-                : rep.PayloadHidden ? "PARTIAL (PEB temiz, VAD izi var)"
-                : "FAIL (PEB'de gorunur)");
+            rep.ProcessAlive ? L"true" : L"false",
+            rep.MappedBaseReadable ? L"true" : L"false",
+            rep.PayloadHidden ? L"true" : L"false",
+            (rep.PayloadHidden && !rep.VadPeSignatureFound) ? L"PASS"
+                : rep.PayloadHidden ? L"PARTIAL (PEB temiz, VAD izi var)"
+                : L"FAIL (PEB'de gorunur)");
+
+        int utf8Len = WideCharToMultiByte(CP_UTF8, 0, json, -1, nullptr, 0, nullptr, nullptr);
+        if (utf8Len <= 0) return;
+
+        std::string utf8(static_cast<size_t>(utf8Len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, json, -1, utf8.data(), utf8Len, nullptr, nullptr);
+
+        FILE* f = nullptr;
+        _wfopen_s(&f, path.c_str(), L"wb");
+        if (!f) return;
+        fwrite(utf8.data(), 1, utf8.size(), f);
         fclose(f);
         rep.ReportFilePath = path;
     }
@@ -543,10 +555,11 @@ bool VerifyTargetProcess(Process& proc, const VerifyOptions& opts, VerifyReport&
     InternalLog(L"[*] A) BlackBone modulleri : %s", report.InBlackBoneModules ? L"VAR" : L"yok");
     InternalLog(L"[*] B) Toolhelp snapshot   : %s", report.InToolhelpSnapshot ? L"VAR" : L"yok");
     InternalLog(L"[*] C) Manuel Ldr yuruyusu : %s", report.InManualLdrWalk ? L"VAR" : L"yok");
-    InternalLog(L"[*] D) VAD PE imzasi       : %s%s",
-        report.VadPeSignatureFound ? L"VAR @ 0x" : L"yok",
-        report.VadPeSignatureFound ? L"" : L"");
-    if (report.VadPeSignatureFound)
+    InternalLog(L"[*] D) VAD PE imzasi       : %s", report.VadPeSignatureFound ? L"VAR" : L"yok");
+    InternalLog(L"[*] D2) VAD mapped region  : %s%s",
+        report.VadMappedRegionFound ? L"VAR @ 0x" : L"yok",
+        report.VadMappedRegionFound ? L"" : L"");
+    if (report.VadMappedRegionFound || report.VadPeSignatureFound)
         InternalLog(L"    VAD hit base: 0x%p", (void*)report.VadHitBase);
     InternalLog(L"[*] Canlilik: %s, MappedBase okunabilir: %s",
         report.ProcessAlive ? L"EVET" : L"HAYIR",
@@ -554,10 +567,20 @@ bool VerifyTargetProcess(Process& proc, const VerifyOptions& opts, VerifyReport&
 
     WriteJsonReport(pid, opts, report, bits);
     InternalLog(L"[+] Rapor: %s", report.ReportFilePath.c_str());
-    InternalLog(L"[*] VERDICT: %s",
-        report.PayloadHidden && !report.VadPeSignatureFound ? L"PASS"
-            : report.PayloadHidden ? L"PARTIAL (PEB temiz, VAD izi)"
-            : L"FAIL (PEB'de gorunur)");
+
+    // Verdict: gizlilik + (biliniyorsa) mapped region varlığı + okunabilirlik
+    const wchar_t* verdict;
+    if (!report.PayloadHidden)
+        verdict = L"FAIL (PEB'de gorunur)";
+    else if (opts.MappedBase && !report.VadMappedRegionFound)
+        verdict = L"SUSPICIOUS (PEB'de yok ama VAD region'i da yok — map kaybolmus?)";
+    else if (opts.MappedBase && !report.MappedBaseReadable)
+        verdict = L"PARTIAL (region var ama okunamiyor — trim/unload supheli)";
+    else if (!report.VadPeSignatureFound && (report.VadMappedRegionFound || !opts.MappedBase))
+        verdict = L"PASS (PEB temiz, VAD'de PE imzasi yok)";
+    else
+        verdict = L"PARTIAL (PEB temiz, VAD izi var)";
+    InternalLog(L"[*] VERDICT: %s", verdict);
 
     return report.PayloadHidden;
 }
