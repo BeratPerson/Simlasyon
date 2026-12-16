@@ -540,6 +540,11 @@ std::vector<ModuleDataPtr> Native::EnumSections()
                 continue;
 
             // Hack for x86 OS
+            // NOT (KOBypass): targetWow64 icin 32-bit okuma denendi → AV!
+            // 64-bit OS'ta MemorySectionName HER ZAMAN 64-bit layout doner
+            // (hedef 32-bit olsa bile). 32-bit okuma → truncated Buffer →
+            // garbage pointer → StripPath AV (ko_inject 0xC0000005, sleeper
+            // testi kaniti 02:35).
             if (_wowBarrier.x86OS == true)
             {
                 _UNICODE_STRING_T<DWORD>* ustr32 = reinterpret_cast<_UNICODE_STRING_T<DWORD>*>(ustr);
@@ -629,6 +634,11 @@ std::vector<ModuleDataPtr> Native::EnumPEHeaders()
         if (status == STATUS_SUCCESS)
         {
             // Hack for x86 OS
+            // NOT (KOBypass): targetWow64 icin 32-bit okuma denendi → AV!
+            // 64-bit OS'ta MemorySectionName HER ZAMAN 64-bit layout doner
+            // (hedef 32-bit olsa bile). 32-bit okuma → truncated Buffer →
+            // garbage pointer → StripPath AV (ko_inject 0xC0000005, sleeper
+            // testi kaniti 02:35).
             if (_wowBarrier.x86OS == true)
             {
                 _UNICODE_STRING_T<DWORD>* ustr32 = reinterpret_cast<_UNICODE_STRING_T<DWORD>*>(ustr);

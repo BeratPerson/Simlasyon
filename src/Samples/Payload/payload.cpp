@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdarg>
+#include "../KOSymbols.h"
 
 #ifndef PAYLOAD_DELAY_MS
 #define PAYLOAD_DELAY_MS 3500
@@ -43,19 +44,29 @@ static BOOL g_logCsInit = FALSE;
 
 static void LogInit()
 {
+    if (g_logCsInit) return;
     InitializeCriticalSection(&g_logCs);
     g_logCsInit = TRUE;
 
-    DWORD n = GetFileAttributesW(g_logPath);
-    if (n == INVALID_FILE_ATTRIBUTES)
+    // C:\ yazilabilirligini DOSRUDAN dene (eski kod dosya varligina bakti:
+    // ilk calismada dosya yok → hep %TEMP%'e dusuyordu)
+    HANDLE hTest = CreateFileW(g_logPath, FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hTest == INVALID_HANDLE_VALUE)
     {
         // C:\ yazma izni yoksa %TEMP%'e düş
         wchar_t tmp[MAX_PATH] = {};
         if (GetTempPathW(MAX_PATH, tmp))
         {
+            g_logPath[0] = 0;
             wcsncat_s(g_logPath, tmp, MAX_PATH);
             wcsncat_s(g_logPath, L"ko_payload.log", MAX_PATH);
         }
+    }
+    else
+    {
+        CloseHandle(hTest);
     }
 }
 
@@ -87,6 +98,148 @@ static void LogWrite(const wchar_t* fmt, ...)
         CloseHandle(h);
     }
     LeaveCriticalSection(&g_logCs);
+}
+
+// ============================================================================
+// KO karakter okuma — in-process, __try/__except guard'lı
+//
+// Chain: peb->ImageBaseAddress (main module) + KO_RVA_PTR_CHR → CPlayerMySelf*
+//        → alanlar (isim, level, HP/MP, gold, ...)
+// NOT: GetModuleHandleW("KnightOnLine.exe") PEB Ldr listesine bakar; xigncode
+//      onu gizlediğinden base'i PEB'in ImageBaseAddress alanından alıyoruz
+//      (PEB okunabilir kalır, sadece Ldr listesi boş).
+// ============================================================================
+struct CharInfo
+{
+    bool    ChainOk{ false };   // CPlayerMySelf* okunabildi mi
+    bool    Alive{ false };     // HP/LEVEL makul mü (oyuna giriş kanıtı)
+    uintptr_t Base{ 0 };        // main module base
+    uintptr_t Chr{ 0 };         // CPlayerMySelf*
+    char    Name[32]{ 0 };
+    int32_t Level{ 0 }, Hp{ 0 }, MaxHp{ 0 }, Mp{ 0 }, MaxMp{ 0 };
+    int32_t Gold{ 0 }, Np{ 0 }, Zone{ 0 }, Id{ 0 };
+};
+
+// Guard'lı okuma: okunamayan adres → false (AV yutmaz)
+static bool SafeRead(uintptr_t addr, void* dst, size_t size)
+{
+    if (!addr || !dst || !size) return false;
+    __try
+    {
+        CopyMemory(dst, (LPCVOID)addr, size);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+template<typename T>
+static bool SafeReadV(uintptr_t addr, T& out)
+{
+    return SafeRead(addr, &out, sizeof(T));
+}
+
+// Main module base: PEB.ImageBaseAddress (PEB gizli Ldr listesiyle etkilenmez)
+static uintptr_t GetMainModuleBase()
+{
+    PPEB peb = nullptr;
+#ifdef _WIN64
+    peb = (PPEB)__readgsqword(0x60);
+#else
+    peb = (PPEB)__readfsdword(0x30);
+#endif
+    if (!peb) return 0;
+
+    uintptr_t base = 0;
+#ifdef _WIN64
+    SafeReadV((uintptr_t)peb + 0x10, base);   // PEB64.ImageBaseAddress +0x10
+#else
+    SafeReadV((uintptr_t)peb + 0x08, base);   // PEB32.ImageBaseAddress +0x08
+#endif
+    return base;
+}
+
+// Karakter bilgisini oku (her çağırmada taze)
+static CharInfo ReadCharacter()
+{
+    CharInfo ci;
+    ci.Base = GetMainModuleBase();
+    if (!ci.Base)
+    {
+        LogWrite(L"[KO] ! Main module base okunamadi (PEB.ImageBaseAddress)");
+        return ci;
+    }
+
+    // CPlayerMySelf* chain
+    uintptr_t chr = 0;
+    if (!SafeReadV(ci.Base + KOSymbols::KO_RVA_PTR_CHR, chr) || !chr)
+    {
+        LogWrite(L"[KO] ! CHR chain fail: base=0x%p +0x%X okunamadi/NULL",
+                 (void*)ci.Base, KOSymbols::KO_RVA_PTR_CHR);
+        return ci;
+    }
+    ci.Chr = chr;
+    ci.ChainOk = true;
+
+    const auto& o = KOSymbols::KO;
+
+    SafeReadV(chr + o.ID,     ci.Id);
+    SafeReadV(chr + o.LEVEL,  ci.Level);
+    SafeReadV(chr + o.HP,     ci.Hp);
+    SafeReadV(chr + o.MAXHP,  ci.MaxHp);
+    SafeReadV(chr + o.MP,     ci.Mp);
+    SafeReadV(chr + o.MAXMP,  ci.MaxMp);
+    SafeReadV(chr + o.GOLD,   ci.Gold);
+    SafeReadV(chr + o.NP,     ci.Np);
+    SafeReadV(chr + o.ZONE,   ci.Zone);
+
+    // İsim: MSVC std::string — buf ptr @ NAME, size @ NAME_LEN
+    uintptr_t nameBuf = 0;
+    uint32_t nameLen = 0;
+    if (SafeReadV(chr + o.NAME, nameBuf) && SafeReadV(chr + o.NAME_LEN, nameLen) &&
+        nameBuf && nameLen > 0 && nameLen < 31)
+    {
+        char tmp[32] = {};
+        if (SafeRead(nameBuf, tmp, nameLen))
+        {
+            tmp[nameLen] = 0;
+            strncpy_s(ci.Name, _countof(ci.Name), tmp, _TRUNCATE);
+        }
+    }
+
+    // Alive sezgisi: level 1-255 arası + HP>0 (oyuna giriş yapmış karakter)
+    ci.Alive = (ci.Level > 0 && ci.Level < 256) && (ci.Hp > 0);
+
+    return ci;
+}
+
+// Write test: HP adresine aynı değer geri yaz (zararsız, write path kanıtı)
+static bool WriteTest(CharInfo& ci)
+{
+    if (!ci.ChainOk) return false;
+    const auto& o = KOSymbols::KO;
+
+    int32_t hp = 0;
+    if (!SafeReadV(ci.Chr + o.HP, hp))
+    {
+        LogWrite(L"[KO] WriteTest: HP okunamadi");
+        return false;
+    }
+
+    __try
+    {
+        CopyMemory((LPVOID)(ci.Chr + o.HP), &hp, sizeof(hp));
+        LogWrite(L"[KO] WriteTest OK: chr+0x%X (0x%p) <- HP=%d (ayni deger)",
+                 o.HP, (void*)(ci.Chr + o.HP), hp);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        LogWrite(L"[KO] WriteTest: yazma exception (0x%08X)", GetExceptionCode());
+        return false;
+    }
 }
 
 // ============================================================================
@@ -151,28 +304,43 @@ static BOOL SelfUnlinkPEB(HMODULE hSelf)
 #endif
     if (!peb || !peb->Ldr) return FALSE;
 
-    // Runtime bitness: bu DLL'in kendisi 64-bit mi?
-    BOOL is64 = FALSE;
-#if defined(_WIN64)
-    is64 = TRUE;
-#else
+    // Runtime bitness: IsWow64Process — 32-bit process x64 OS'ta WOW64 → x86 PEB.
+    // (GetNativeSystemInfo YANLIT: x64 OS'ta hep AMD64 doner → x86 PEB'e x64
+    //  offset'ler → liste walk'inda SONSUZ DONGU — izolasyon testinde kanitli)
+    BOOL is64 = TRUE;
+#ifndef _WIN64
     {
-        SYSTEM_INFO si;
-        GetNativeSystemInfo(&si);
-        is64 = (si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64);
+        BOOL isWow = FALSE;
+        typedef BOOL(WINAPI* PFNIsWow64Process)(HANDLE, PBOOL);
+        auto pIsWow64 = (PFNIsWow64Process)GetProcAddress(
+            GetModuleHandleW(L"kernel32.dll"), "IsWow64Process");
+        if (pIsWow64)
+        {
+            pIsWow64(GetCurrentProcess(), &isWow);
+            is64 = !isWow;
+        }
+        else
+        {
+            SYSTEM_INFO si;
+            GetNativeSystemInfo(&si);
+            is64 = (si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64);
+        }
     }
 #endif
 
     PebOffsets off = GetPebOffsets(is64);
     BYTE* ldr = (BYTE*)peb->Ldr;
+    LogWrite(L"[*] SelfUnlinkPEB: peb=0x%p ldr=0x%p is64=%d", (void*)peb, (void*)ldr, is64 ? 1 : 0);
     BOOL unlinked = FALSE;
 
     for (int li = 0; li < 3; ++li)
     {
         PLIST_ENTRY listHead = (PLIST_ENTRY)(ldr + off.ListHead[li]);
         PLIST_ENTRY entry = listHead->Flink;
+        int guard = 0;
 
-        while (entry != listHead)
+        // guard: yanlis offset yuzunden sonsuz dongu olursa thread'i kurtar
+        while (entry != listHead && guard++ < 4096)
         {
             PLIST_ENTRY next = entry->Flink;
             BYTE* entryBase = (BYTE*)entry - off.EntryLink[li];
@@ -216,22 +384,38 @@ static void WipePEHeader(HMODULE hSelf)
 
     __try
     {
+        // BlackBone WipeHeader flag'i header sayfasini zaten sildi:
+        // zero + PAGE_NOACCESS + MEM_DECOMMIT → dogrudan okuma AV atar.
+        // Once VirtualProtect ile re-commit (icerik sifirdir), sonra oku.
+        DWORD oldProt = 0;
+        if (!VirtualProtect(hSelf, 0x1000, PAGE_EXECUTE_READWRITE, &oldProt))
+        {
+            LogWrite(L"[!] WipePE: VirtualProtect basarisiz (err=%lu)", GetLastError());
+            return;
+        }
+
         PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)hSelf;
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        {
+            VirtualProtect(hSelf, 0x1000, oldProt, &oldProt);
+            LogWrite(L"[+] PE header zaten wipe edilmis (BlackBone WipeHeader) — re-commit+restore OK");
+            return;
+        }
 
         PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((BYTE*)hSelf + dos->e_lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+        if (nt->Signature != IMAGE_NT_SIGNATURE)
+        {
+            VirtualProtect(hSelf, 0x1000, oldProt, &oldProt);
+            return;
+        }
 
         DWORD size = nt->OptionalHeader.SizeOfHeaders;
-        if (!size) return;
-
-        DWORD oldProt = 0;
-        if (VirtualProtect(hSelf, size, PAGE_EXECUTE_READWRITE, &oldProt))
+        if (size)
         {
             ZeroMemory(hSelf, size);
-            VirtualProtect(hSelf, size, oldProt, &oldProt);
             LogWrite(L"[+] PE header wipe tamamlandi (%lu byte)", size);
         }
+        VirtualProtect(hSelf, 0x1000, oldProt, &oldProt);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -252,10 +436,12 @@ static void MonitorThread(HMODULE hSelf)
         Sleep(1000);
 
         // Kendi kod sayfası okunabilir mi? (unload/trim belirtisi)
+        // NOT: hSelf+0 BlackBone WipeHeader ile DECOMMIT edilmis olabilir
+        // (zero + PAGE_NOACCESS + MEM_DECOMMIT) → kendi .text'imizi probe et
         BOOL readable = TRUE;
         __try
         {
-            volatile uint8_t probe = *(volatile uint8_t*)hSelf;
+            volatile uint8_t probe = *(volatile uint8_t*)&MonitorThread;
             (void)probe;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
@@ -305,6 +491,177 @@ static void UiTestThread(HMODULE hSelf)
 #endif
 
 // ============================================================================
+// Karakter GUI paneli — WS_POPUP tool window, 500ms timer ile taze okuma
+//
+//   [F1] taze oku   [F2] write test (HP geri yaz)   [ESC] kapat
+//
+// Manual-map uyumu: hInstance = DLL module handle (GetModuleHandleW calismaz),
+// WndProc .text'te (header wipe'dan etkilenmez), MT CRT.
+// ============================================================================
+static const wchar_t* GUI_CLASS = L"KoPayloadCharPanel";
+static const UINT_PTR GUI_TIMER = 1;
+static CharInfo g_char;
+static bool g_writeTestArmed = false;
+
+static void FormatCharLine(CharInfo& ci, wchar_t* out, size_t cap)
+{
+    if (!ci.ChainOk)
+    {
+        _snwprintf_s(out, cap, _TRUNCATE,
+            L"KO BYPASS — CHAR PANEL\r\n\r\n"
+            L"Base   : 0x%08X\r\n"
+            L"ChrPtr : (bulunamadi — chain fail)\r\n\r\n"
+            L"Oyuna giris yapmayi dene veya F1'e bas.",
+            (unsigned)ci.Base);
+        return;
+    }
+
+    _snwprintf_s(out, cap, _TRUNCATE,
+        L"KO BYPASS — CHAR PANEL          [%s]\r\n"
+        L"----------------------------------------\r\n"
+        L"Name   : %-24S\r\n"
+        L"Level  : %-6d\r\n"
+        L"HP     : %d / %d\r\n"
+        L"MP     : %d / %d\r\n"
+        L"Gold   : %d\r\n"
+        L"NP     : %d\r\n"
+        L"Zone   : %d\r\n"
+        L"----------------------------------------\r\n"
+        L"Base   : 0x%08X   Chr: 0x%08X\r\n"
+        L"[F1] refresh  [F2] write-test  [ESC] close\r\n",
+        ci.Alive ? L"IN-GAME" : L"NO-CHAR",
+        ci.Name,
+        ci.Level,
+        ci.Hp, ci.MaxHp,
+        ci.Mp, ci.MaxMp,
+        ci.Gold, ci.Np, ci.Zone,
+        (unsigned)ci.Base, (unsigned)ci.Chr);
+}
+
+static LRESULT CALLBACK GuiWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+        SetTimer(hWnd, GUI_TIMER, 500, nullptr);
+        LogWrite(L"[GUI] Panel olusturuldu (500ms refresh).");
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == GUI_TIMER)
+        {
+            g_char = ReadCharacter();
+
+            if (g_writeTestArmed)
+            {
+                g_writeTestArmed = false;
+                WriteTest(g_char);
+            }
+
+            InvalidateRect(hWnd, nullptr, TRUE);
+            return 0;
+        }
+        break;
+
+    case WM_KEYDOWN:
+        if (wParam == VK_F1)
+        {
+            g_char = ReadCharacter();
+            LogWrite(L"[GUI] F1: refresh (chain=%d name=%S lvl=%d hp=%d)",
+                     g_char.ChainOk ? 1 : 0, g_char.Name, g_char.Level, g_char.Hp);
+            InvalidateRect(hWnd, nullptr, TRUE);
+        }
+        else if (wParam == VK_F2)
+        {
+            g_writeTestArmed = true;
+            LogWrite(L"[GUI] F2: write-test sonraki tick'te uygulanacak.");
+        }
+        else if (wParam == VK_ESCAPE)
+        {
+            LogWrite(L"[GUI] ESC: panel kapatiliyor.");
+            DestroyWindow(hWnd);
+        }
+        return 0;
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hWnd, &ps);
+
+        wchar_t text[1024] = {};
+        FormatCharLine(g_char, text, _countof(text));
+
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        SetBkMode(hdc, TRANSPARENT);
+        DrawTextW(hdc, text, -1, &rc, DT_LEFT | DT_TOP | DT_NOCLIP);
+
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+
+    case WM_DESTROY:
+        KillTimer(hWnd, GUI_TIMER);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void GuiThread(HMODULE hSelf)
+{
+    LogWrite(L"[*] GUI thread basladi.");
+
+    // İlk okuma (pencere açılmadan önce — loga düşsün)
+    g_char = ReadCharacter();
+    LogWrite(L"[KO] Ilk okuma: base=0x%p chr=0x%p chain=%d name=%S lvl=%d hp=%d/%d",
+             (void*)g_char.Base, (void*)g_char.Chr, g_char.ChainOk ? 1 : 0,
+             g_char.Name, g_char.Level, g_char.Hp, g_char.MaxHp);
+
+    HINSTANCE hInst = (HINSTANCE)hSelf;   // manual-map: GetModuleHandleW calismaz
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc   = GuiWndProc;
+    wc.hInstance     = hInst;
+    wc.lpszClassName = GUI_CLASS;
+    wc.hCursor       = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+
+    if (!RegisterClassExW(&wc))
+    {
+        LogWrite(L"[-] GUI: RegisterClassExW basarisiz (err=%lu)", GetLastError());
+        return;
+    }
+
+    HWND hWnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        GUI_CLASS, L"KO Bypass — Char Panel",
+        WS_POPUP,
+        40, 40, 420, 320,
+        nullptr, nullptr, hInst, nullptr);
+
+    if (!hWnd)
+    {
+        LogWrite(L"[-] GUI: CreateWindowExW basarisiz (err=%lu)", GetLastError());
+        return;
+    }
+
+    ShowWindow(hWnd, SW_SHOWNORMAL);
+    UpdateWindow(hWnd);
+    LogWrite(L"[+] GUI: pencere gorunur (hwnd=0x%p).", (void*)hWnd);
+
+    // Message loop — payload yaşam döngüsü (worker da burada kalır artık)
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    LogWrite(L"[*] GUI: message loop cikti.");
+}
+
+// ============================================================================
 static DWORD WINAPI WorkerThread(LPVOID param)
 {
     HMODULE hSelf = (HMODULE)param;
@@ -315,6 +672,7 @@ static DWORD WINAPI WorkerThread(LPVOID param)
 
     // XignCode init + hash check dongusunun gecmesini bekle
     Sleep(PAYLOAD_DELAY_MS);
+    LogWrite(L"[*] Sleep %d ms tamamlandi — gizleme asamasina geciliyor", PAYLOAD_DELAY_MS);
 
     __try
     {
@@ -332,6 +690,13 @@ static DWORD WINAPI WorkerThread(LPVOID param)
             hSelf, 0, nullptr);
         if (hMon) CloseHandle(hMon);
 
+        // Karakter GUI paneli (message loop bu thread'de yaşar)
+        HANDLE hGui = CreateThread(nullptr, 0,
+            [](LPVOID p) -> DWORD { GuiThread((HMODULE)p); return 0; },
+            hSelf, 0, nullptr);
+        if (hGui) CloseHandle(hGui);
+        else LogWrite(L"[-] GUI: CreateThread basarisiz (err=%lu)", GetLastError());
+
 #ifdef PAYLOAD_UI_TESTS
         HANDLE hUi = CreateThread(nullptr, 0,
             [](LPVOID p) -> DWORD { UiTestThread((HMODULE)p); return 0; },
@@ -340,7 +705,7 @@ static DWORD WINAPI WorkerThread(LPVOID param)
 #endif
 
         // Worker burada yaşar (payload yaşam döngüsü)
-        LogWrite(L"[+] Payload aktif. Bu satirdan sonra sadece [HB] tick'leri.");
+        LogWrite(L"[+] Payload aktif. GUI + monitor calisiyor.");
         for (;;) Sleep(60000);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -359,8 +724,14 @@ extern "C" BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVO
     {
         DisableThreadLibraryCalls(hModule);
 
+        // Erken kanit: DllMain calisti mi? (worker thread olse bile iz birak)
+        LogInit();
+        LogWrite(L"[+] DllMain ATTACH (hModule=0x%p, tid=%lu, pid=%lu)",
+                 hModule, GetCurrentThreadId(), GetCurrentProcessId());
+
         HANDLE hThread = CreateThread(nullptr, 0, WorkerThread, hModule, 0, nullptr);
         if (hThread) CloseHandle(hThread);
+        else LogWrite(L"[-] DllMain: CreateThread BASARISIZ (err=%lu)", GetLastError());
     }
     return TRUE;
 }

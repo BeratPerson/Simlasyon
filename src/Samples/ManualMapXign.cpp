@@ -1,4 +1,5 @@
 #include "ManualMapXign.h"
+#include "BlackBone/Misc/Utils.h"
 #include <iostream>
 #include <cstdarg>
 #include <cstdio>
@@ -6,6 +7,7 @@
 #include <thread>
 #include <tlhelp32.h>
 #include <winternl.h>
+#include <string>
 
 using namespace blackbone;
 
@@ -26,6 +28,31 @@ static void InternalLog(const wchar_t* fmt, ...)
     vswprintf_s(buf, _countof(buf), fmt, args);
     va_end(args);
     g_logCb(L"%s", buf);
+}
+
+// ============================================================================
+// Diag dosya logu — PS 2>&1 stream karışmasında kaybolan satırlar (özellikle
+// MapImage NTSTATUS'ı) için bağımsız kanıt: her satır C:\ko_diag.log'a da
+// yazılır (append, reopen'lı — inject kısa ömürlü).
+// ============================================================================
+static void DiagLog(const wchar_t* fmt, ...)
+{
+    wchar_t buf[2048] = {};
+    va_list args;
+    va_start(args, fmt);
+    vswprintf_s(buf, _countof(buf), fmt, args);
+    va_end(args);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t line[2200];
+    swprintf_s(line, _countof(line), L"[%02d:%02d:%02d.%03d] %s\r\n",
+               st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
+
+    static FILE* f = nullptr;
+    if (!f) _wfopen_s(&f, L"C:\\ko_diag.log", L"a, ccs=UTF-8");
+    if (f) { fwprintf(f, L"%s", line); fflush(f); }
+    fwprintf(stdout, L"%s", line);   // stdout'a da bas (setvbuf _IONBF)
 }
 
 DWORD FindProcessByName(const wchar_t* procName)
@@ -61,9 +88,14 @@ bool WaitForModuleXign(Process& proc, const wchar_t* modName, DWORD timeoutMs)
         auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
 
-        if (proc.modules().GetModule(modName))
+        // LdrList once; PEB gizliyse/x3 listede degilse Sections taramasi
+        // (PID 13604 kaniti: x3.xem @ 0x68D50000 yalnizca Sections'ta gorundu)
+        auto mod = proc.modules().GetModule(modName);
+        if (!mod)
+            mod = proc.modules().GetModule(modName, Sections);
+
+        if (mod)
         {
-            auto mod = proc.modules().GetModule(modName);
             InternalLog(L"[+] '%s' modulu bellekte yakalandi! Taban Adresi: 0x%p, Boyut: 0x%X (%lld ms sonra)",
                 modName, (void*)mod->baseAddress, mod->size, elapsedMs);
             return true;
@@ -297,13 +329,33 @@ bool RemoteUnlinkModule(Process& proc, uintptr_t modBase, const wchar_t* nameTag
 
 uintptr_t ManualMapDll(Process& proc, const wchar_t* dllPath)
 {
-    InternalLog(L"[*] ManualMap: Haritalama baslatiliyor (DLL: %s)...", dllPath);
+    DiagLog(L"[*] ManualMap: Haritalama baslatiliyor (DLL: %s)...", dllPath);
 
     eLoadFlags flags = eLoadFlags::WipeHeader;
     if (NT_SUCCESS(Driver().EnsureLoaded()))
         flags |= eLoadFlags::HideVAD;
     else
+    {
+        DiagLog(L"[!] BlackBone driver yok — HideVAD devre disi. VAD'da gorunur olacak (F6).");
         InternalLog(L"[!] BlackBone driver yok — HideVAD devre disi. VAD'da gorunur olacak (F6).");
+    }
+
+    // Teşhis: modül cache ön-isıtma — ntdll PEB'de gizliyse Sections/PEHeaders
+    // taramasıyla bul (CreateWorkerThread'in GetModule(ntdll, Sections) çağrısı
+    // cache'ten bulmalı). Sonuçları diag loguna yaz.
+    {
+        auto m32 = proc.modules().GetModule(L"ntdll.dll", Sections, mt_mod32);
+        auto m64 = proc.modules().GetModule(L"ntdll.dll", Sections, mt_mod64);
+        DiagLog(L"[*] Pre-warm ntdll: mod32=%s mod64=%s",
+            m32 ? (L"0x" + std::to_wstring((uint64_t)m32->baseAddress)).c_str() : L"YOK",
+            m64 ? (L"0x" + std::to_wstring((uint64_t)m64->baseAddress)).c_str() : L"YOK");
+        if (!m32)
+        {
+            auto m32ph = proc.modules().GetModule(L"ntdll.dll", PEHeaders, mt_mod32);
+            DiagLog(L"[*] Pre-warm ntdll PEHeaders mod32: %s",
+                m32ph ? (L"0x" + std::to_wstring((uint64_t)m32ph->baseAddress)).c_str() : L"YOK");
+        }
+    }
 
     auto t0 = std::chrono::steady_clock::now();
     auto image = proc.mmap().MapImage(dllPath, flags);
@@ -312,12 +364,17 @@ uintptr_t ManualMapDll(Process& proc, const wchar_t* dllPath)
 
     if (!image)
     {
-        InternalLog(L"[-] MapImage basarisiz! NTSTATUS: 0x%08X", image.status);
+        DiagLog(L"[-] MapImage basarisiz! NTSTATUS: 0x%08X (%lld ms)",
+            image.status, (long long)mapMs);
+        DiagLog(L"[-] Aciklama: %s", Utils::GetErrorDescription(image.status).c_str());
+        InternalLog(L"[-] MapImage basarisiz! NTSTATUS: 0x%08X (detay: C:\\ko_diag.log)", image.status);
         return 0;
     }
 
     auto modInfo = image.result();
     uintptr_t base = static_cast<uintptr_t>(modInfo->baseAddress);
+    DiagLog(L"[+] Manual Map tamamlandi. Base: 0x%p, Boyut: 0x%X (%lld ms)",
+        (void*)base, modInfo->size, (long long)mapMs);
     InternalLog(L"[+] Manual Map tamamlandi. Base: 0x%p, Boyut: 0x%X (%lld ms)",
         (void*)base, modInfo->size, (long long)mapMs);
 

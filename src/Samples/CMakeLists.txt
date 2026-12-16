@@ -75,7 +75,7 @@ add_library(ko_payload SHARED
 )
 
 target_include_directories(ko_payload PRIVATE ${SAMPLES_INCLUDES})
-target_link_libraries(ko_payload PRIVATE user32)
+target_link_libraries(ko_payload PRIVATE user32 gdi32)
 set_property(TARGET ko_payload PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set_target_properties(ko_payload PROPERTIES OUTPUT_NAME "payload" PREFIX "")
 
