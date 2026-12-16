@@ -58,6 +58,9 @@ struct VerifyReport
     // D: VAD'de PE-imzalı executable region bulundu mu
     bool VadPeSignatureFound{ false };
     uintptr_t VadHitBase{ 0 };
+    // D2: mappedBase'in kendisi bir VAD region'ında mı (WipeHeader sonrası
+    //     MZ aramak işe yaramaz — region varlığı kanıtı)
+    bool VadMappedRegionFound{ false };
     // Canlılık
     bool ProcessAlive{ false };
     bool MappedBaseReadable{ false };
